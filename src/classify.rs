@@ -3,9 +3,8 @@ use std::collections::HashMap;
 use hyper::Method;
 use serde_json::Value;
 
-use crate::config::{ACTIONS, BindPath, Resource};
 use crate::guard::{create, exec, field, has_opts, parse};
-use crate::policy::{Request, Target};
+use crate::policy::{ACTIONS, BindPath, Request, Resource, Target};
 
 #[derive(Debug)]
 pub enum Classified {
