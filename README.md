@@ -51,9 +51,9 @@ rules:
 
 Container create (`docker create` and `docker run`) is rejected whatever the rules say when it asks for a way out to the host. The 403 names the field. Rejected:
 
-- `Privileged`, `CapAdd`, `Devices` and `VolumesFrom`, when set
-- `PidMode`, `IpcMode`, `NetworkMode` and `UTSMode` set to `host` or `container:<x>`, in any case. Joining another container's namespaces gets around exec rules.
-- `SecurityOpt` with `seccomp` or `apparmor` set to `unconfined`, in the `=` or the old `:` form
+- `Privileged`, `CapAdd`, `Devices`, `DeviceCgroupRules`, `DeviceRequests` (`--gpus`) and `VolumesFrom`, when set
+- `PidMode`, `IpcMode`, `NetworkMode`, `UTSMode`, `CgroupnsMode` and `UsernsMode` set to `host` or `container:<x>`, in any case. Joining another container's namespaces gets around exec rules.
+- `SecurityOpt` with anything but `no-new-privileges` (also as `no-new-privileges:true` or `=true`). Other options set seccomp or apparmor profiles, `label=disable` and the like.
 - `MaskedPaths` or `ReadonlyPaths` set at all (`--security-opt systempaths=unconfined` sends them empty)
 - `Mounts` of a type other than `bind`, `volume` or `tmpfs`, and volume mounts with driver options (local options `type=none,o=bind,device=/` are a host bind)
 - host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`, or that are read-write on a path that is only allowed read-only

@@ -29,7 +29,14 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
         _ => true,
     };
     // VolumesFrom mounts everything another container has, which may be the docker socket
-    for f in ["Privileged", "CapAdd", "Devices", "VolumesFrom"] {
+    for f in [
+        "Privileged",
+        "CapAdd",
+        "Devices",
+        "DeviceCgroupRules",
+        "DeviceRequests",
+        "VolumesFrom",
+    ] {
         if field(hc, f)?.is_some_and(set) {
             return never(f);
         }
@@ -41,19 +48,29 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
         }
     }
     // `container:<x>` joins another container's namespaces, which gets around exec rules
-    for f in ["PidMode", "IpcMode", "NetworkMode", "UTSMode"] {
+    for f in [
+        "PidMode",
+        "IpcMode",
+        "NetworkMode",
+        "UTSMode",
+        "CgroupnsMode",
+        "UsernsMode",
+    ] {
         let mode = field(hc, f)?.and_then(Value::as_str).unwrap_or("");
         let m = mode.to_ascii_lowercase();
         if m == "host" || m.starts_with("container:") {
             return never(&format!("{f} {mode}"));
         }
     }
+    // Every other option can loosen confinement: a seccomp profile, an apparmor profile, label=disable.
+    // The daemon still takes the old `key:value` form.
     for opt in strings(field(hc, "SecurityOpt")?, "SecurityOpt")? {
-        let o = opt.to_ascii_lowercase();
-        // the daemon still takes the old `key:value` form
-        if ["seccomp", "apparmor"]
-            .iter()
-            .any(|k| [format!("{k}=unconfined"), format!("{k}:unconfined")].contains(&o))
+        if ![
+            "no-new-privileges",
+            "no-new-privileges:true",
+            "no-new-privileges=true",
+        ]
+        .contains(&opt)
         {
             return never(&format!("SecurityOpt {opt}"));
         }

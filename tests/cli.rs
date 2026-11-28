@@ -1898,6 +1898,15 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
             "Mounts",
         ),
         (&["--security-opt", "systempaths=unconfined"], "MaskedPaths"),
+        (&["--security-opt", "label=disable"], "SecurityOpt"),
+        (
+            &["--security-opt", "apparmor=docker-default"],
+            "SecurityOpt",
+        ),
+        (&["--device-cgroup-rule", "c 1:3 mr"], "DeviceCgroupRules"),
+        (&["--gpus", "all"], "DeviceRequests"),
+        (&["--cgroupns", "host"], "CgroupnsMode"),
+        (&["--userns", "host"], "UsernsMode"),
     ] {
         let out = proxy.docker(&[&["create"], flags, &["busybox"]].concat());
         assert!(
@@ -1915,6 +1924,20 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
             "HostConfig.SecurityOpt",
         ),
         (r#"{"ReadonlyPaths":[]}"#, "HostConfig.ReadonlyPaths"),
+        (
+            r#"{"SecurityOpt":["seccomp={\"defaultAction\":\"SCMP_ACT_ALLOW\"}"]}"#,
+            "HostConfig.SecurityOpt",
+        ),
+        (
+            r#"{"SecurityOpt":["writable-cgroups=true"]}"#,
+            "HostConfig.SecurityOpt",
+        ),
+        (
+            r#"{"SecurityOpt":["no-new-privileges","label:disable"]}"#,
+            "HostConfig.SecurityOpt",
+        ),
+        (r#"{"CgroupnsMode":"HOST"}"#, "HostConfig.CgroupnsMode"),
+        (r#"{"UsernsMode":"Host"}"#, "HostConfig.UsernsMode"),
         (r#"{"privileged":true}"#, "must be spelled"),
     ] {
         let body = format!(r#"{{"Image":"busybox","HostConfig":{host_config}}}"#);
@@ -1934,4 +1957,17 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
         r#"{"Image":"busybox","HostConfig":{"NetworkMode":"bridge","PidMode":"","VolumesFrom":null,"MaskedPaths":null,"Mounts":[{"Type":"volume","Source":"v","Target":"/v","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{}}}}]}}"#,
     );
     assert!(resp.contains("fake daemon got POST"), "{resp}");
+    // and so do the spellings of no-new-privileges
+    for opt in [
+        "no-new-privileges",
+        "no-new-privileges:true",
+        "no-new-privileges=true",
+    ] {
+        let out = proxy.docker(&["create", "--security-opt", opt, "busybox"]);
+        assert!(
+            stderr(&out).contains("fake daemon got POST"),
+            "{opt}: {}",
+            stderr(&out)
+        );
+    }
 }
