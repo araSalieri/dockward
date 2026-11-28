@@ -9,6 +9,16 @@ pub struct Target {
     pub labels: HashMap<String, String>,
 }
 
+impl Target {
+    /// A target with only a name, such as a name a request creates.
+    pub fn named(name: impl Into<String>) -> Target {
+        Target {
+            name: name.into(),
+            labels: HashMap::new(),
+        }
+    }
+}
+
 /// What the classifier saw in a request that rules can check.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -24,6 +34,17 @@ pub struct Decision {
     /// 1-based index of the deciding rule, `None` for the default deny.
     pub rule: Option<usize>,
     pub reason: String,
+}
+
+impl Decision {
+    /// A deny that no rule made.
+    pub fn deny(reason: impl Into<String>) -> Decision {
+        Decision {
+            allow: false,
+            rule: None,
+            reason: reason.into(),
+        }
+    }
 }
 
 /// `targets` are what to check. Empty means the request has no target (e.g. list).
@@ -63,18 +84,14 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
         match first(Effect::Allow, name) {
             Some((i, _)) => allowed_by = allowed_by.or(Some(i + 1)),
             None => {
-                return Decision {
-                    allow: false,
-                    rule: None,
-                    reason: format!(
-                        "denied: no rule allows {} {}{}",
-                        req.resource.as_str(),
-                        req.action,
-                        name.filter(|t| !t.name.is_empty())
-                            .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
-                            .unwrap_or_default()
-                    ),
-                };
+                return Decision::deny(format!(
+                    "denied: no rule allows {} {}{}",
+                    req.resource.as_str(),
+                    req.action,
+                    name.filter(|t| !t.name.is_empty())
+                        .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                        .unwrap_or_default()
+                ));
             }
         }
     }
@@ -108,13 +125,7 @@ rules:
             action,
             target: target.map(String::from),
         };
-        let targets: Vec<Target> = target
-            .into_iter()
-            .map(|n| Target {
-                name: n.into(),
-                labels: Default::default(),
-            })
-            .collect();
+        let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
         decide(&req, &targets, &config)
     }
 
@@ -276,13 +287,7 @@ rules:
                 action,
                 target: target.map(String::from),
             };
-            let targets: Vec<Target> = target
-                .into_iter()
-                .map(|n| Target {
-                    name: n.into(),
-                    labels: Default::default(),
-                })
-                .collect();
+            let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
             decide(&req, &targets, &config).allow
         };
         use Resource::*;

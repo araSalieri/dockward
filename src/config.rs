@@ -188,12 +188,16 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
                 RawBindPath::Path(p) => (p, false),
                 RawBindPath::Entry(e) => (e.path, e.rw),
             };
-            let path = Regex::new(&format!("^(?:{p})$"))
-                .map_err(|e| format!("bad bind_paths regex: {e}"))?;
+            let path = full_match(&p).map_err(|e| format!("bad bind_paths regex: {e}"))?;
             Ok(BindPath { path, rw })
         })
         .collect::<Result<_, String>>()?;
     Ok(Config { rules, bind_paths })
+}
+
+/// Compiles `p` to match whole strings only.
+fn full_match(p: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&format!("^(?:{p})$"))
 }
 
 fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
@@ -205,9 +209,8 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
             None => return Err(format!("rule {n}: unknown action {a:?}")),
         }
     }
-    let full = |p: &str, what: &str| {
-        Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("rule {n}: bad {what} regex: {e}"))
-    };
+    let full =
+        |p: &str, what: &str| full_match(p).map_err(|e| format!("rule {n}: bad {what} regex: {e}"));
     let name = r.name.as_deref().map(|p| full(p, "name")).transpose()?;
     let labels = r
         .labels

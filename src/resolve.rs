@@ -31,10 +31,7 @@ pub async fn resolve(socket: &Path, r: &PolicyRequest, id: &str) -> Result<Vec<T
             Resource::Image => image_ref(id),
             _ => id.to_string(),
         };
-        return Ok(vec![Target {
-            name,
-            labels: Default::default(),
-        }]);
+        return Ok(vec![Target::named(name)]);
     }
     if status != StatusCode::OK {
         return Err(format!("inspect returned {status}"));

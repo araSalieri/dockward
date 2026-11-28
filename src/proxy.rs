@@ -70,14 +70,7 @@ async fn handle(
         _ => (req, None),
     };
     let (checked, decision) = match classified {
-        _ if form => (
-            None,
-            Decision {
-                allow: false,
-                rule: None,
-                reason: "denied: form bodies are not allowed".into(),
-            },
-        ),
+        _ if form => (None, Decision::deny("denied: form bodies are not allowed")),
         Classified::Open => (
             None,
             Decision {
@@ -88,19 +81,13 @@ async fn handle(
         ),
         Classified::Unknown => (
             None,
-            Decision {
-                allow: false,
-                rule: None,
-                reason: "denied: endpoint not covered by any rule".into(),
-            },
+            Decision::deny("denied: endpoint not covered by any rule"),
         ),
         Classified::Blocked => (
             None,
-            Decision {
-                allow: false,
-                rule: None,
-                reason: "denied: swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc endpoints are always denied".into(),
-            },
+            Decision::deny(
+                "denied: swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc endpoints are always denied",
+            ),
         ),
         Classified::Checked(r) => {
             let mut d = check(&r, None, &config, &socket).await;
@@ -108,11 +95,7 @@ async fn handle(
                 && r.action == "exec"
                 && let Err(reason) = guard_exec(&mut req).await
             {
-                d = Decision {
-                    allow: false,
-                    rule: None,
-                    reason: format!("denied: {reason}"),
-                };
+                d = Decision::deny(format!("denied: {reason}"));
             }
             (Some(r), d)
         }
@@ -121,26 +104,12 @@ async fn handle(
                 .expect("body read for WithBody")
                 .and_then(|b| body_checks(r.clone(), &b, &config.bind_paths))
             {
-                Err(e) => (
-                    Some(r),
-                    Decision {
-                        allow: false,
-                        rule: None,
-                        reason: format!("denied: {e}"),
-                    },
-                ),
+                Err(e) => (Some(r), Decision::deny(format!("denied: {e}"))),
                 Ok(checks) => check_each(checks, &config, &socket).await,
             }
         }
         Classified::All(checks) => check_each(checks, &config, &socket).await,
-        Classified::Denied(reason) => (
-            None,
-            Decision {
-                allow: false,
-                rule: None,
-                reason,
-            },
-        ),
+        Classified::Denied(reason) => (None, Decision::deny(reason)),
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
     if !decision.allow {
@@ -185,11 +154,10 @@ async fn check(
     };
     match targets {
         Ok(t) => decide(r, &t, config),
-        Err(e) => Decision {
-            allow: false,
-            rule: None,
-            reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
-        },
+        Err(e) => Decision::deny(format!(
+            "denied: cannot look up {}: {e}",
+            r.resource.as_str()
+        )),
     }
 }
 

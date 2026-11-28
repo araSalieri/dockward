@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::config::{ACTIONS, BindPath, Resource};
-use crate::guard::{create, field, parse};
+use crate::guard::{create, field, has_opts, parse};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -53,11 +53,10 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
     };
     // A name the request creates (pull, build, a new tag) is checked as written.
     let as_written = |resource, action, name: Option<String>| {
-        let target = name.clone().map(|name| Target {
-            name,
-            labels: HashMap::new(),
-        });
-        (request(resource, action, name.as_deref()), target)
+        (
+            request(resource, action, name.as_deref()),
+            name.as_deref().map(Target::named),
+        )
     };
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
@@ -75,10 +74,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 (request(Resource::Container, "rename", Some(id)), None),
                 (
                     request(Resource::Container, "create", Some(new)),
-                    Some(Target {
-                        name: new.into(),
-                        labels: HashMap::new(),
-                    }),
+                    Some(Target::named(new)),
                 ),
             ]),
             _ => Classified::Unknown,
@@ -337,10 +333,7 @@ pub fn body_checks(
     }
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
-        let opts = field(&v, "DriverOpts")?;
-        if r.resource == Resource::Volume
-            && opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new()))
-        {
+        if r.resource == Resource::Volume && has_opts(field(&v, "DriverOpts")?) {
             return Err("volume DriverOpts are always denied".into());
         }
         let name = match field(&v, "Name")? {

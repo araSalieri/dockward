@@ -102,7 +102,7 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
                     },
                     _ => None,
                 };
-                if opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new())) {
+                if has_opts(opts) {
                     return never("Mounts volume DriverConfig.Options");
                 }
             }
@@ -110,6 +110,11 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// True when a driver options field is set to something other than null or `{}`.
+pub fn has_opts(opts: Option<&Value>) -> bool {
+    opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new()))
 }
 
 /// Lexically cleans an absolute path like Go's `path.Clean`.
