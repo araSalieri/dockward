@@ -1,0 +1,35 @@
+# Hermes Agent talks to Docker only through the proxy. Only the proxy mounts the real socket.
+services:
+  dockward:
+    build: ..
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./config.yaml:/config.yaml:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # No ports: the proxy is reachable only on the internal network.
+    networks: [docker-api]
+
+  hermes:
+    image: nousresearch/hermes-agent:v0.23.5
+    restart: unless-stopped
+    command: ["gateway", "run"]
+    environment:
+      DOCKER_HOST: tcp://dockward:2375
+      HERMES_UID: ${HERMES_UID:-10000}
+      HERMES_GID: ${HERMES_GID:-10000}
+    volumes:
+      # Use ~/.hermes:/opt/data instead to share your existing Hermes config.
+      - hermes-data:/opt/data
+    depends_on: [dockward]
+    # default gives Hermes internet access for its model provider.
+    networks: [default, docker-api]
+
+networks:
+  docker-api:
+    internal: true
+
+volumes:
+  hermes-data:
