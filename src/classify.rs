@@ -12,6 +12,8 @@ pub enum Classified {
     Open,
     /// No known endpoint: always denied.
     Unknown,
+    /// Swarm and other APIs the proxy does not check: always denied, whatever the rules say.
+    Blocked,
     Checked(Request),
     /// Needs the JSON body for more targets: see [`body_checks`].
     WithBody(Request),
@@ -56,6 +58,14 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET", ["info"]) => checked(Resource::System, "info", None),
         ("GET", ["events"]) => checked(Resource::System, "events", None),
         ("GET", ["system", "df"]) => checked(Resource::System, "df", None),
+        (
+            _,
+            [
+                "swarm" | "services" | "nodes" | "tasks" | "plugins" | "secrets" | "configs"
+                | "session",
+                ..,
+            ],
+        ) => Classified::Blocked,
         _ => Classified::Unknown,
     }
 }

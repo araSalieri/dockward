@@ -74,6 +74,14 @@ async fn handle(
                 reason: "denied: endpoint not covered by any rule".into(),
             },
         ),
+        Classified::Blocked => (
+            None,
+            Decision {
+                allow: false,
+                rule: None,
+                reason: "denied: swarm, services, nodes, tasks, plugins, secrets, configs and sessions are always denied".into(),
+            },
+        ),
         Classified::Checked(r) => {
             let d = check(&r, None, &config, &socket).await;
             (Some(r), d)
