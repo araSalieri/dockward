@@ -594,3 +594,48 @@ rules:
     let out = create(Some(&preprod), "preprod");
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn rename_needs_rename_on_the_old_name_and_create_on_the_new_one() {
+    let p = prefix();
+    let [deployment, scratch, tmp, protected, renamed] = [
+        format!("{p}-deployment-x"),
+        format!("{p}-scratch-x"),
+        format!("{p}-tmp"),
+        format!("{p}-deployment-y"),
+        format!("{p}-renamed"),
+    ];
+    let _guard = Containers::create(&[deployment.clone(), scratch.clone()]);
+    let _renamed = Containers(vec![tmp.clone(), protected.clone(), renamed.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [rename, create, delete], effect: allow}}
+  - {{resource: container, actions: [rename, delete], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: container, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    // rename-then-delete fails at the rename
+    let out = proxy.docker(&["rename", &deployment, &tmp]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!proxy.docker(&["rm", &tmp]).status.success());
+    assert!(Containers::exists(&deployment));
+
+    // renaming to a protected name is denied too
+    let out = proxy.docker(&["rename", &scratch, &protected]);
+    assert!(
+        stderr(&out).contains("denied by rule 3"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(Containers::exists(&scratch));
+
+    let out = proxy.docker(&["rename", &scratch, &renamed]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Containers::exists(&renamed));
+}

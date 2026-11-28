@@ -10,6 +10,10 @@ pub enum Classified {
     /// No known endpoint: always denied.
     Unknown,
     Checked(Request),
+    /// Container create: the name is in `target`, the labels come from the request body.
+    Create(Request),
+    /// Every request must be allowed, e.g. rename needs `rename` on the old name and `create` on the new one.
+    All(Vec<Request>),
 }
 
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified {
@@ -21,21 +25,26 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         .trim_start_matches('/')
         .split('/')
         .collect();
-    let checked = |resource, action, target: Option<&str>| {
-        Classified::Checked(Request {
-            resource,
-            action,
-            target: target.map(String::from),
-        })
+    let request = |resource, action, target: Option<&str>| Request {
+        resource,
+        action,
+        target: target.map(String::from),
     };
+    let checked = |resource, action, target| Classified::Checked(request(resource, action, target));
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
-        // A create names something that doesn't exist yet, so its target is checked as written.
         ("POST", ["containers", "create"]) => match name_param(query) {
-            Ok(name) => checked(Resource::Container, "create", name),
+            Ok(name) => Classified::Create(request(Resource::Container, "create", name)),
             Err(()) => Classified::Unknown,
+        },
+        ("POST", ["containers", id, "rename"]) => match name_param(query) {
+            Ok(Some(new)) => Classified::All(vec![
+                request(Resource::Container, "rename", Some(id)),
+                request(Resource::Container, "create", Some(new)),
+            ]),
+            _ => Classified::Unknown,
         },
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
         (

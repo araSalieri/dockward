@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use http_body_util::{BodyExt, Either, Full, Limited};
@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
 use crate::classify::{Classified, classify};
-use crate::config::{Config, Resource};
+use crate::config::Config;
 use crate::policy::{self, Decision, Target, decide};
 use crate::resolve::resolve;
 
@@ -57,37 +57,17 @@ async fn handle(
         ),
         Classified::Unknown => (
             None,
-            Decision {
-                allow: false,
-                rule: None,
-                reason: "denied: endpoint not covered by any rule".into(),
-            },
+            denied("denied: endpoint not covered by any rule".into()),
         ),
-        Classified::Checked(r) => {
-            let targets = match &r.target {
-                _ if (r.resource, r.action) == (Resource::Container, "create") => {
-                    read_json(&mut req)
-                        .await
-                        .and_then(|body| create_target(&r, &body))
-                        .map_err(|e| format!("denied: bad create body: {e}"))
-                }
-                // A create names something that doesn't exist yet: check the name as written.
-                _ if r.action == "create" => Ok(vec![Target {
-                    name: r.target.clone().unwrap_or_default(),
-                    labels: Default::default(),
-                }]),
-                None => Ok(Vec::new()),
-                Some(id) => resolve(&socket, r.resource, id)
-                    .await
-                    .map_err(|e| format!("denied: cannot look up {}: {e}", r.resource.as_str())),
-            };
-            let d = match targets {
+        Classified::Checked(r) => check_all(vec![r], &config, &socket).await,
+        Classified::All(rs) => check_all(rs, &config, &socket).await,
+        Classified::Create(r) => {
+            let d = match read_json(&mut req)
+                .await
+                .and_then(|body| create_target(&r, &body))
+            {
                 Ok(t) => decide(&r, &t, &config),
-                Err(reason) => Decision {
-                    allow: false,
-                    rule: None,
-                    reason,
-                },
+                Err(e) => denied(format!("denied: bad create body: {e}")),
             };
             (Some(r), d)
         }
@@ -103,6 +83,50 @@ async fn handle(
             &format!("proxy: docker socket: {e}"),
         ),
     })
+}
+
+/// Decides each request in turn and stops at the first deny.
+/// Returns the decision and the request it is about, for the audit log.
+async fn check_all(
+    rs: Vec<policy::Request>,
+    config: &Config,
+    socket: &Path,
+) -> (Option<policy::Request>, Decision) {
+    let mut out = (None, denied("denied: nothing to check".into()));
+    for r in rs {
+        let targets = match &r.target {
+            // A create names something that doesn't exist yet: check the name as written.
+            Some(name) if r.action == "create" => Ok(vec![Target {
+                name: name.clone(),
+                labels: Default::default(),
+            }]),
+            None => Ok(Vec::new()),
+            Some(id) => resolve(socket, r.resource, id).await,
+        };
+        let d = match targets {
+            Ok(t) => decide(&r, &t, config),
+            Err(e) => denied(format!(
+                "denied: cannot look up {}: {e}",
+                r.resource.as_str()
+            )),
+        };
+        let allow = d.allow;
+        if out.0.is_none() || !allow {
+            out = (Some(r), d);
+        }
+        if !allow {
+            break;
+        }
+    }
+    out
+}
+
+fn denied(reason: String) -> Decision {
+    Decision {
+        allow: false,
+        rule: None,
+        reason,
+    }
 }
 
 /// Reads a JSON request body and puts the bytes back, so the request can still be forwarded.
