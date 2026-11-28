@@ -65,6 +65,7 @@ A rule's `actions` list takes verbs and aliases. A config with an unknown action
 | `logs` | `docker logs` |
 | `stats` | `docker stats` |
 | `top` | `docker top` |
+| `wait` | `docker wait`, and every `docker run` (it waits for the exit code) |
 | `archive-read` | `docker cp` out of a container |
 | `archive-write` | `docker cp` into a container |
 | `commit` | `docker commit` |
@@ -79,11 +80,11 @@ A rule's `actions` list takes verbs and aliases. A config with an unknown action
 
 | Alias | Expands to |
 | --- | --- |
-| `read` | `list`, `inspect`, `logs`, `stats`, `top`, `archive-read`, `info`, `events`, `df` |
+| `read` | `list`, `inspect`, `logs`, `stats`, `top`, `archive-read`, `info`, `events`, `df`, `wait` |
 | `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
 | `delete` | `delete` |
 
-`exec`, `attach` and `prune` are in no alias, so they must be named in a rule. `exec` and `attach` give a shell or the main process's input. `prune` removes resources without naming them, so name and label rules can't protect anything from it. Note that `docker run` without `-d` attaches to the container, so it needs `attach` as well as `create` and `start`.
+`exec`, `attach` and `prune` are in no alias, so they must be named in a rule. `exec` and `attach` give a shell or the main process's input. `prune` removes resources without naming them, so name and label rules can't protect anything from it. Note that `docker run` without `-d` attaches to the container, so it needs `attach` as well as `create`, `start` and `wait`.
 
 ## Environment variables
 

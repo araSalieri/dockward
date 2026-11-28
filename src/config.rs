@@ -35,6 +35,7 @@ pub const ACTIONS: &[&str] = &[
     "info",
     "events",
     "df",
+    "wait",
 ];
 
 /// What each alias expands to. `delete` is both a verb and an alias. `prune` is in no alias
@@ -52,6 +53,7 @@ const ALIASES: &[(&str, &[&str])] = &[
             "info",
             "events",
             "df",
+            "wait",
         ],
     ),
     (

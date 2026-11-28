@@ -52,7 +52,8 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
             [
                 "containers",
                 id,
-                action @ ("start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "update"),
+                action @ ("start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "update"
+                | "wait"),
             ],
         )
         | ("GET", ["containers", id, action @ ("top" | "stats")]) => ACTIONS

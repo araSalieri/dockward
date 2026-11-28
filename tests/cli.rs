@@ -486,7 +486,7 @@ fn lifecycle_verbs_follow_their_rules() {
             .unwrap();
         assert!(out.status.success(), "run {name}: {}", stderr(&out));
     }
-    let verbs = "[start, stop, restart, kill, pause, unpause, update, top, stats]";
+    let verbs = "[start, stop, restart, kill, pause, unpause, update, top, stats, wait]";
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -505,6 +505,7 @@ rules:
         &["stop", "-t", "0"],
         &["start"],
         &["kill"],
+        &["wait"],
     ];
     for cmd in commands {
         let run = |name: &str| proxy.docker(&[*cmd, &[name][..]].concat());

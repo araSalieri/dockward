@@ -226,6 +226,7 @@ rules:
                     "info",
                     "events",
                     "df",
+                    "wait",
                 ],
             ),
             (
@@ -255,7 +256,7 @@ rules:
         for &(alias, verbs) in sets {
             let policy =
                 format!("rules: [{{resource: container, actions: [{alias}], effect: allow}}]");
-            for &action in crate::config::ACTIONS {
+            for &action in crate::config::ACTIONS.iter().chain(verbs) {
                 let d = check(&policy, action, Some("x"));
                 assert_eq!(
                     d.allow,
