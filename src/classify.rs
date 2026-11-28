@@ -22,7 +22,8 @@ pub enum Classified {
 
 pub fn classify(method: &Method, path: &str) -> Classified {
     // The daemon decodes the path, so `deployment%2Dx` would dodge name rules. Docker names never need it.
-    if path.contains('%') {
+    // The daemon redirects `//`, `/./` and `/../` to the cleaned path, which the classifier never saw.
+    if path.contains('%') || path.contains("//") || path.split('/').any(|s| s == "." || s == "..") {
         return Classified::Unknown;
     }
     let segs: Vec<&str> = strip_version(path)
@@ -63,7 +64,7 @@ pub fn classify(method: &Method, path: &str) -> Classified {
             _,
             [
                 "swarm" | "services" | "nodes" | "tasks" | "plugins" | "secrets" | "configs"
-                | "session",
+                | "session" | "grpc",
                 ..,
             ],
         ) => Classified::Blocked,

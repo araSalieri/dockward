@@ -79,7 +79,7 @@ async fn handle(
             Decision {
                 allow: false,
                 rule: None,
-                reason: "denied: swarm, services, nodes, tasks, plugins, secrets, configs and sessions are always denied".into(),
+                reason: "denied: swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc endpoints are always denied".into(),
             },
         ),
         Classified::Checked(r) => {

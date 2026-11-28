@@ -760,9 +760,11 @@ fn swarm_services_plugins_and_secrets_are_always_denied() {
         ("GET", "/tasks"),
         ("GET", "/configs"),
         ("POST", "/session"),
+        ("POST", "/grpc"),
     ] {
         let resp = raw_request(&proxy.addr, method, path, "");
         assert!(resp.starts_with("HTTP/1.1 403"), "{path}: {resp}");
+        assert!(resp.contains("are always denied"), "{path}: {resp}");
     }
 }
 
@@ -837,4 +839,22 @@ fn volume_create_with_driver_opts_is_denied() {
         stderr(&out)
     );
     assert!(!Removed::exists("volume", &name));
+}
+
+#[test]
+fn unclean_paths_are_denied() {
+    // The daemon redirects these to the cleaned path, which the classifier never saw.
+    let proxy = proxy_without_daemon(
+        "rules: [{resource: container, actions: [list, delete], effect: allow}]",
+    );
+    for path in [
+        "//version",
+        "/v1.57//containers/json",
+        "/./containers/json",
+        "/containers/x/../json",
+        "/containers/json/..",
+    ] {
+        let resp = raw_request(&proxy.addr, "GET", path, "");
+        assert!(resp.starts_with("HTTP/1.1 403"), "{path}: {resp}");
+    }
 }
