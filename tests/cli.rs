@@ -1560,6 +1560,30 @@ rules:
 }
 
 #[test]
+fn build_only_runs_on_the_default_bridge_or_no_network() {
+    let proxy = proxy_without_daemon("rules: [{resource: image, actions: [build], effect: allow}]");
+    for mode in ["host", "HOST", "container:x", "mynet"] {
+        let resp = raw_request(
+            &proxy.addr,
+            "POST",
+            &format!("/build?networkmode={mode}"),
+            "",
+        );
+        assert!(resp.starts_with("HTTP/1.1 403"), "{mode}: {resp}");
+        assert!(resp.contains("networkmode"), "{mode}: {resp}");
+    }
+    for query in [
+        "",
+        "?networkmode=default",
+        "?networkmode=bridge",
+        "?networkmode=none",
+    ] {
+        let resp = raw_request(&proxy.addr, "POST", &format!("/build{query}"), "");
+        assert!(resp.starts_with("HTTP/1.1 502"), "{query}: {resp}");
+    }
+}
+
+#[test]
 fn tag_and_push_follow_name_rules() {
     let p = prefix();
     // Nothing listens on 127.0.0.1:9, so an allowed push fails without leaving the host.

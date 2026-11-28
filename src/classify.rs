@@ -171,8 +171,14 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 None => Classified::Unknown,
             }
         }
-        ("POST", ["build"]) if get("networkmode") == "host" => {
-            Classified::Denied("denied: build with networkmode=host is never allowed".into())
+        // host, another container's network or a named network reach more than the default bridge
+        ("POST", ["build"])
+            if !matches!(get("networkmode"), "" | "default" | "bridge" | "none") =>
+        {
+            Classified::Denied(format!(
+                "denied: build with networkmode={} is never allowed",
+                get("networkmode")
+            ))
         }
         ("POST", ["build"]) => {
             let tags: Vec<_> = q

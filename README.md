@@ -103,7 +103,7 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 - A request on an existing image (inspect, push, the source of `docker tag`) is checked against every tag of that image, and any deny wins. `docker rmi` by ID or digest checks every tag too, but `docker rmi app:latest` only removes that tag, so only that tag is checked.
 - New names are checked as written: the pulled name, each `-t` of `docker build`, the new name in `docker tag` (with `tag`), and the new image in `docker commit` (with `create`).
 - `docker commit c img` needs `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
-- `docker build --network host` is always denied. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
+- `docker build --network` is always denied unless it is `default`, `bridge` or `none`. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
 - `docker pull -a` and `docker push -a` are denied: pull or push one tag at a time.
 
 `docker rename old new` needs `rename` allowed on `old` and `create` allowed on `new`, so a protected container can't be renamed and then deleted, and nothing can be renamed to a protected name.
