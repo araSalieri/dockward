@@ -4,7 +4,7 @@ A Docker socket proxy with name rules. It looks like a Docker daemon on TCP `:23
 
 ## Setup
 
-`example/` holds a compose file with Hermes Agent and the proxy, and a policy that allows CRUD on everything except `deployment-*` containers.
+`example/` holds a compose file with Hermes Agent and the proxy, and a policy that allows CRUD on everything except `deployment-*` containers and images, and no prune.
 
 ```sh
 cd example

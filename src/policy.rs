@@ -268,7 +268,7 @@ rules:
     }
 
     #[test]
-    fn example_policy_allows_crud_except_on_deployment_containers() {
+    fn example_policy_allows_crud_except_on_deployment_resources() {
         let config = parse(include_str!("../example/config.yaml")).unwrap();
         let allowed = |resource, action, target: Option<&str>| {
             let req = Request {
@@ -300,14 +300,25 @@ rules:
             (Container, "stop", Some("deployment-api"), false),
             (Container, "rename", Some("deployment-api"), false),
             (Container, "archive-read", Some("deployment-api"), false),
-            // prune has no target, so it could remove stopped deployment containers
-            (Container, "prune", None, false),
-            (Image, "pull", Some("busybox"), true),
-            (Image, "delete", Some("busybox"), true),
+            (Image, "pull", Some("busybox:latest"), true),
+            (Image, "delete", Some("busybox:latest"), true),
+            (Image, "inspect", Some("deployment-api:latest"), true),
+            // pull, build and commit could overwrite a deployment tag too
+            (Image, "pull", Some("deployment-api:latest"), false),
+            (Image, "build", Some("deployment-api:latest"), false),
+            (Image, "create", Some("deployment-api:latest"), false),
+            (Image, "tag", Some("deployment-api:latest"), false),
+            (Image, "push", Some("deployment-api:latest"), false),
+            (Image, "delete", Some("deployment-api:latest"), false),
             (Volume, "create", Some("data"), true),
             (Volume, "delete", Some("data"), true),
             (Network, "create", Some("net"), true),
             (Network, "connect", Some("net"), true),
+            // prune has no target, so it could remove deployment resources
+            (Container, "prune", None, false),
+            (Image, "prune", None, false),
+            (Volume, "prune", None, false),
+            (Network, "prune", None, false),
             (System, "info", None, true),
         ] {
             assert_eq!(
