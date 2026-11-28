@@ -1,0 +1,23 @@
+# Hermes may do CRUD on everything except deployment-* containers, which it can only see.
+# Anything no rule allows is denied, and a matching deny beats any allow.
+rules:
+  # Container prune is left out on purpose: it has no target, so it could remove stopped deployment containers.
+  - resource: container
+    actions: [list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, commit]
+    effect: allow
+  - resource: container
+    actions: [create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, archive-read, archive-write, commit]
+    name: deployment-.*
+    effect: deny
+  - resource: image
+    actions: [list, inspect, create, pull, push, tag, build, delete, prune]
+    effect: allow
+  - resource: volume
+    actions: [list, inspect, create, delete, prune]
+    effect: allow
+  - resource: network
+    actions: [list, inspect, create, delete, connect, disconnect, prune]
+    effect: allow
+  - resource: system
+    actions: [info, events, df]
+    effect: allow
