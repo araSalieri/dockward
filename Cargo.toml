@@ -1,0 +1,14 @@
+[package]
+name = "dockward"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
