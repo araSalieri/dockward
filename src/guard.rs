@@ -7,9 +7,8 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// Rejects an exec create body that asks for `Privileged`, whatever the rules say.
-pub fn exec(body: &[u8]) -> Result<(), String> {
-    let v = parse(body)?;
-    if field(&v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
+pub fn exec(v: &Value) -> Result<(), String> {
+    if field(v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
         return Err("privileged exec is never allowed".into());
     }
     Ok(())

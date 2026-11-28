@@ -4,7 +4,7 @@ use hyper::Method;
 use serde_json::Value;
 
 use crate::config::{ACTIONS, BindPath, Resource};
-use crate::guard::{create, field, has_opts, parse};
+use crate::guard::{create, exec, field, has_opts, parse};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -98,7 +98,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         ("POST", ["exec", _, "start" | "resize"]) | ("GET", ["exec", _, "json"]) => {
             Classified::Open
         }
-        ("POST", ["containers", id, "exec"]) => checked(Resource::Container, "exec", Some(id)),
+        ("POST", ["containers", id, "exec"]) => with_body(Resource::Container, "exec", Some(id)),
         // resize comes with attach (and run -it) when the client has a TTY
         ("POST", ["containers", id, "attach" | "resize"]) => {
             checked(Resource::Container, "attach", Some(id))
@@ -327,6 +327,7 @@ fn has_tag(r: &str) -> bool {
 
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
+/// Exec is checked on its container once the body passes the exec guard.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
 /// Container create also checks volume `create` on each named volume it mounts, since mounting a missing one creates it.
 pub fn body_checks(
@@ -337,6 +338,10 @@ pub fn body_checks(
     let v = parse(body)?;
     let volumes = match (r.resource, r.action) {
         (Resource::Container, "create") => create(&v, bind_paths)?,
+        (Resource::Container, "exec") => {
+            exec(&v)?;
+            return Ok(vec![(r, None)]);
+        }
         _ => Vec::new(),
     };
     if r.action == "create" {

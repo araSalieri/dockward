@@ -20,7 +20,7 @@ use crate::resolve::resolve;
 
 type Body = Either<Incoming, Full<Bytes>>;
 
-/// Create and connect bodies are small JSON documents.
+/// Create, exec and connect bodies are small JSON documents.
 const MAX_BODY: usize = 1 << 20;
 
 pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathBuf>) {
@@ -91,13 +91,7 @@ async fn handle(
             ),
         ),
         Classified::Checked(r) => {
-            let mut d = check(&r, None, &config, &socket).await;
-            if d.allow
-                && r.action == "exec"
-                && let Err(reason) = guard_exec(&mut req).await
-            {
-                d = Decision::deny(format!("denied: {reason}"));
-            }
+            let d = check(&r, None, &config, &socket).await;
             (Some(r), d)
         }
         Classified::WithBody(r) => {
@@ -187,18 +181,6 @@ async fn check_each(
     }
     let (r, d) = denied.or(first).expect("at least one check");
     (Some(r), d)
-}
-
-/// Buffers the exec create body and rejects `Privileged`, whatever the rules say.
-async fn guard_exec(req: &mut Request<Body>) -> Result<(), String> {
-    let body = std::mem::replace(req.body_mut(), Either::Right(Full::default()));
-    let bytes = Limited::new(body, 1 << 20)
-        .collect()
-        .await
-        .map_err(|e| format!("cannot read exec body: {e}"))?
-        .to_bytes();
-    *req.body_mut() = Either::Right(Full::new(bytes.clone()));
-    crate::guard::exec(&bytes)
 }
 
 async fn forward(
