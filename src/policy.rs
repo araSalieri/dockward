@@ -219,7 +219,13 @@ rules:
                 action,
                 target: target.map(String::from),
             };
-            let targets: Vec<String> = target.into_iter().map(String::from).collect();
+            let targets: Vec<Target> = target
+                .into_iter()
+                .map(|n| Target {
+                    name: n.into(),
+                    labels: Default::default(),
+                })
+                .collect();
             decide(&req, &targets, &config).allow
         };
         use Resource::*;
