@@ -527,3 +527,70 @@ rules:
         stderr(&out)
     );
 }
+
+#[test]
+fn create_and_run_are_denied_for_a_protected_name() {
+    let p = prefix();
+    let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
+    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [create], effect: allow}}
+  - {{resource: container, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    for cmd in [&["create"][..], &["run", "-d"]] {
+        let out = proxy.docker(&[cmd, &["--name", &deployment, "busybox", "true"]].concat());
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{cmd:?}: {}",
+            stderr(&out)
+        );
+        assert!(!Containers::exists(&deployment));
+    }
+    let out = proxy.docker(&["create", "--name", &scratch, "busybox", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Containers::exists(&scratch));
+}
+
+#[test]
+fn create_with_a_protected_label_is_denied() {
+    let p = prefix();
+    let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
+    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [create], effect: allow}
+  - {resource: container, actions: [create], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+    let create = |name: Option<&str>, env: &str| {
+        let label = format!("env={env}");
+        let mut args = vec!["create", "--label", &label];
+        if let Some(name) = name {
+            args.extend(["--name", name]);
+        }
+        let out = proxy.docker(&[&args[..], &["busybox", "true"]].concat());
+        if name.is_none() && out.status.success() {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let _ = Command::new("docker").args(["rm", "-f", &id]).output();
+        }
+        out
+    };
+
+    // with or without a name
+    for name in [Some(&prod[..]), None] {
+        let out = create(name, "prod");
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{name:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!Containers::exists(&prod));
+
+    let out = create(Some(&preprod), "preprod");
+    assert!(out.status.success(), "{}", stderr(&out));
+}

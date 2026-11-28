@@ -12,7 +12,7 @@ pub enum Classified {
     Checked(Request),
 }
 
-pub fn classify(method: &Method, path: &str) -> Classified {
+pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified {
     // The daemon decodes the path, so `deployment%2Dx` would dodge name rules. Docker names never need it.
     if path.contains('%') {
         return Classified::Unknown;
@@ -32,6 +32,11 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
+        // A create names something that doesn't exist yet, so its target is checked as written.
+        ("POST", ["containers", "create"]) => match name_param(query) {
+            Ok(name) => checked(Resource::Container, "create", name),
+            Err(()) => Classified::Unknown,
+        },
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
         (
             "POST",
@@ -49,6 +54,28 @@ pub fn classify(method: &Method, path: &str) -> Classified {
             }),
         _ => Classified::Unknown,
     }
+}
+
+/// The `name` query param. `Err` when a key is encoded, `name` is repeated, or its value is not a
+/// plain Docker name, since the daemon could then read a different name than the rules saw.
+fn name_param(query: Option<&str>) -> Result<Option<&str>, ()> {
+    let mut found = None;
+    for pair in query.unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k.contains(['%', '+']) {
+            return Err(());
+        }
+        if k == "name" {
+            let plain = v
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-/".contains(&c));
+            if found.is_some() || !plain {
+                return Err(());
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
 }
 
 /// Drops an API version prefix like `/v1.45`.

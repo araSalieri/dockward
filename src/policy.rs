@@ -70,7 +70,8 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
                         "denied: no rule allows {} {}{}",
                         req.resource.as_str(),
                         req.action,
-                        name.map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                        name.filter(|t| !t.name.is_empty())
+                            .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
                             .unwrap_or_default()
                     ),
                 };

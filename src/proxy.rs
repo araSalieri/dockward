@@ -1,23 +1,28 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
 use crate::classify::{Classified, classify};
-use crate::config::Config;
-use crate::policy::{Decision, decide};
+use crate::config::{Config, Resource};
+use crate::policy::{self, Decision, Target, decide};
 use crate::resolve::resolve;
 
 type Body = Either<Incoming, Full<Bytes>>;
+
+/// Request bodies the proxy reads (container create) are small JSON documents.
+const MAX_BODY: usize = 1 << 20;
 
 pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathBuf>) {
     loop {
@@ -39,8 +44,9 @@ async fn handle(
     config: Arc<Config>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
+    let mut req = req.map(Either::Left);
     let path = req.uri().path().to_string();
-    let (checked, decision) = match classify(req.method(), &path) {
+    let (checked, decision) = match classify(req.method(), &path, req.uri().query()) {
         Classified::Open => (
             None,
             Decision {
@@ -59,15 +65,28 @@ async fn handle(
         ),
         Classified::Checked(r) => {
             let targets = match &r.target {
+                _ if (r.resource, r.action) == (Resource::Container, "create") => {
+                    read_json(&mut req)
+                        .await
+                        .and_then(|body| create_target(&r, &body))
+                        .map_err(|e| format!("denied: bad create body: {e}"))
+                }
+                // A create names something that doesn't exist yet: check the name as written.
+                _ if r.action == "create" => Ok(vec![Target {
+                    name: r.target.clone().unwrap_or_default(),
+                    labels: Default::default(),
+                }]),
                 None => Ok(Vec::new()),
-                Some(id) => resolve(&socket, r.resource, id).await,
+                Some(id) => resolve(&socket, r.resource, id)
+                    .await
+                    .map_err(|e| format!("denied: cannot look up {}: {e}", r.resource.as_str())),
             };
             let d = match targets {
                 Ok(t) => decide(&r, &t, &config),
-                Err(e) => Decision {
+                Err(reason) => Decision {
                     allow: false,
                     rule: None,
-                    reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
+                    reason,
                 },
             };
             (Some(r), d)
@@ -86,8 +105,30 @@ async fn handle(
     })
 }
 
+/// Reads a JSON request body and puts the bytes back, so the request can still be forwarded.
+async fn read_json(req: &mut Request<Body>) -> Result<Value, String> {
+    let body = std::mem::replace(req.body_mut(), Either::Right(Full::default()));
+    let bytes = Limited::new(body, MAX_BODY)
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+    *req.body_mut() = Either::Right(Full::new(bytes.clone()));
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// A container create is checked against the requested name and the labels it asks for.
+fn create_target(r: &policy::Request, body: &Value) -> Result<Vec<Target>, String> {
+    let labels: Option<HashMap<String, String>> =
+        serde_json::from_value(body["Labels"].clone()).map_err(|e| format!("Labels: {e}"))?;
+    Ok(vec![Target {
+        name: r.target.clone().unwrap_or_default(),
+        labels: labels.unwrap_or_default(),
+    }])
+}
+
 async fn forward(
-    req: Request<Incoming>,
+    req: Request<Body>,
     socket: &PathBuf,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;
