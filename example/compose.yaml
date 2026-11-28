@@ -1,11 +1,38 @@
-# Hermes Agent talks to Docker only through the proxy. Only the proxy mounts the real socket.
+# Lets Hermes Agent, running in a container, start its own containers on the host's Docker with limited access.
+# Hermes talks to Docker only through the proxy. Only the proxy mounts the real socket.
 services:
   dockward:
     build: ..
     restart: unless-stopped
+    environment:
+      # The policy. Edit it, then run docker compose up -d. Write a $ in a regex as $$.
+      PROXY_POLICY: |
+        # Hermes can see containers, images, volumes and networks, plus system info and events.
+        # It can create, run, change and delete only testing-* containers. exec, build, commit, pull and prune stay denied.
+        # Anything no rule allows is denied.
+        rules:
+          - resource: container
+            actions: [list, inspect, logs, stats, top, wait, archive-read]
+            effect: allow
+          # attach is needed by docker run without -d.
+          - resource: container
+            actions: [create, start, stop, restart, kill, pause, unpause, delete, rename, update, attach]
+            name: testing-.*
+            effect: allow
+          - resource: image
+            actions: [list, inspect]
+            effect: allow
+          - resource: volume
+            actions: [list, inspect]
+            effect: allow
+          - resource: network
+            actions: [list, inspect]
+            effect: allow
+          - resource: system
+            actions: [info, events]
+            effect: allow
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./config.yaml:/config.yaml:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

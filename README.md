@@ -1,10 +1,10 @@
 # dockward
 
-A Docker socket proxy with name rules. It looks like a Docker daemon on TCP `:2375`, checks each request against rules in a YAML file, and forwards allowed requests to the real socket. Denied requests get a 403 with `{"message": "denied by rule N (...)"}`, which the docker CLI prints as the error. It is built to let Hermes Agent manage Docker without touching protected containers.
+A Docker socket proxy with name rules. It looks like a Docker daemon on TCP `:2375`, checks each request against a policy of YAML rules, and forwards allowed requests to the real socket. Denied requests get a 403 with `{"message": "denied by rule N (...)"}`, which the docker CLI prints as the error. It is built to let Hermes Agent manage Docker without touching protected containers.
 
 ## Setup
 
-`example/` holds a compose file with Hermes Agent and the proxy, and a policy that allows CRUD on everything except `deployment-*` containers and images, and no prune.
+`example/compose.yaml` runs Hermes Agent and the proxy, so Hermes can start its own containers from inside its container with limited access. The containers run next to Hermes on the host's Docker, not in a Docker inside Hermes. The file holds the policy inline, which lets Hermes see everything and create, run, change and delete only `testing-*` containers. It can't exec, build, commit, pull or prune.
 
 ```sh
 cd example
@@ -16,7 +16,7 @@ docker compose up -d
 - Hermes is on that network plus the default one, for internet access to its model provider, with `DOCKER_HOST=tcp://dockward:2375`.
 - The example uses a named volume for Hermes's data. Swap it for `~/.hermes:/opt/data` to use your existing Hermes config.
 
-To change the policy, edit `config.yaml` and restart the proxy. For another client with a different policy, run a second proxy.
+To change the policy, edit `compose.yaml`, then run `docker compose up -d`. Compose recreates the proxy because its environment changed. For another client with a different policy, run a second proxy.
 
 The image is a static musl binary on `scratch`. Build it on its own with `docker build -t dockward .`.
 
@@ -24,9 +24,15 @@ The image is a static musl binary on `scratch`. Build it on its own with `docker
 
 Hermes's docs don't mention `DOCKER_HOST`, but it works as-is. Hermes's image ships the docker CLI, and its terminal tool passes `DOCKER_HOST` through to the commands it runs. Checked with Hermes v0.23.5 by calling its terminal tool inside the container: `docker ps` went through the proxy, and `docker rm deployment-x` came back with the 403 reason. Nothing else was needed.
 
-## Config
+## Policy
 
-The proxy reads `/config.yaml`. It refuses to start on a bad config (unknown field, resource or action, or bad regex).
+The proxy reads its policy as YAML from the `PROXY_POLICY` env var. It refuses to start when `PROXY_POLICY` is unset, empty or holds a bad policy (unknown field, resource or action, or bad regex).
+
+In a compose file, write the policy as a block under `environment`, as the example does. Compose replaces `$` in env values, so write a `$` in a regex as `$$`. Since regexes already match the whole name, you rarely need one.
+
+With `docker run`, keep the policy in a file and pass it in: `docker run -e PROXY_POLICY="$(cat policy.yaml)" ...`.
+
+The policy is visible in `docker inspect` of the proxy container.
 
 ```yaml
 rules:
@@ -75,7 +81,7 @@ A bind is read-only with `:ro` in `-v` or `readonly` in `--mount`. Bind sources 
 
 ## Actions
 
-A rule's `actions` list takes verbs and aliases. A config with an unknown action fails to start.
+A rule's `actions` list takes verbs and aliases. A policy with an unknown action fails to start.
 
 ### Verbs
 
@@ -127,7 +133,7 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 
 | Variable | Default | |
 |---|---|---|
-| `PROXY_CONFIG` | `/config.yaml` | Policy file |
+| `PROXY_POLICY` | none, required | Policy as YAML |
 | `PROXY_LISTEN` | `0.0.0.0:2375` | Listen address |
 | `DOCKER_SOCKET` | `/var/run/docker.sock` | Real Docker socket |
 

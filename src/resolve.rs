@@ -10,8 +10,7 @@ use serde_json::Value;
 use tokio::net::UnixStream;
 
 use crate::classify::image_ref;
-use crate::config::Resource;
-use crate::policy::{Request as PolicyRequest, Target};
+use crate::policy::{Request as PolicyRequest, Resource, Target};
 
 /// Turns the identifier in a request (name, full ID or ID prefix) into the names and labels rules check,
 /// by calling inspect on the daemon. A 404 falls back to the identifier as written (in its

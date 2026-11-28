@@ -11,9 +11,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 // For the list of every action.
-#[allow(dead_code)]
-#[path = "../src/config.rs"]
-mod config;
+#[path = "../src/policy/actions.rs"]
+mod actions;
 
 fn prefix() -> String {
     format!(
@@ -26,8 +25,7 @@ struct Proxy {
     child: Child,
     addr: String,
     logs: Receiver<String>,
-    /// The config file, and the fake daemon's socket if there is one.
-    temp: Vec<Temp>,
+    fake_socket: Option<Temp>,
 }
 
 /// A temp file or directory, removed on drop.
@@ -46,10 +44,8 @@ impl Proxy {
     }
 
     fn start_with(policy: &str, env: &[(&str, &std::ffi::OsStr)]) -> Proxy {
-        let config = std::env::temp_dir().join(format!("{}.yaml", prefix()));
-        std::fs::write(&config, policy).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
-            .env("PROXY_CONFIG", &config)
+            .env("PROXY_POLICY", policy)
             .env("PROXY_LISTEN", "127.0.0.1:0")
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
@@ -66,7 +62,7 @@ impl Proxy {
             child,
             addr: String::new(),
             logs,
-            temp: vec![Temp(config)],
+            fake_socket: None,
         };
         let first = proxy.next_log();
         proxy.addr = first["addr"]
@@ -283,30 +279,37 @@ fn ps_inspect_and_unknown_endpoints_get_403_without_a_rule() {
 }
 
 #[test]
-fn bad_config_stops_the_proxy_with_a_clear_error() {
+fn bad_policy_stops_the_proxy_with_a_clear_error() {
     let cases = [
+        (None, "PROXY_POLICY"),
+        (Some(""), "PROXY_POLICY"),
+        (Some("# only a comment"), "invalid policy"),
         (
-            "rules: [{resource: container, actions: [delete], name: '(', effect: deny}]",
+            Some("rules: [{resource: container, actions: [delete], name: '(', effect: deny}]"),
             "rule 1: bad name regex",
         ),
         (
-            "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            Some(
+                "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            ),
             "rule 1: bad label env regex",
         ),
         (
-            "rules: [{resource: spaceship, actions: [delete], effect: deny}]",
+            Some("rules: [{resource: spaceship, actions: [delete], effect: deny}]"),
             "unknown variant `spaceship`",
         ),
         (
-            "rules: [{resource: container, actions: [launch], effect: deny}]",
+            Some("rules: [{resource: container, actions: [launch], effect: deny}]"),
             "rule 1: unknown action \"launch\"",
         ),
     ];
     for (policy, expected) in cases {
-        let config = Temp(std::env::temp_dir().join(format!("{}.yaml", prefix())));
-        std::fs::write(&config.0, policy).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
-            .env("PROXY_CONFIG", &config.0)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dockward"));
+        match policy {
+            Some(policy) => cmd.env("PROXY_POLICY", policy),
+            None => cmd.env_remove("PROXY_POLICY"),
+        };
+        let mut child = cmd
             .env("PROXY_LISTEN", "127.0.0.1:0")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -320,9 +323,12 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
         let out = child.wait_with_output().unwrap();
         assert!(
             exited && !out.status.success(),
-            "proxy kept running with {policy}"
+            "proxy kept running with {policy:?}"
         );
         assert_stderr(&out, expected);
+        if policy.is_some_and(|p| !p.is_empty()) {
+            assert_stderr(&out, "invalid policy");
+        }
     }
 }
 
@@ -945,7 +951,7 @@ fn swarm_services_plugins_and_secrets_are_always_denied() {
     let policy: String = ["container", "image", "volume", "network", "system"]
         .iter()
         .map(|r| {
-            let all = config::ACTIONS.join(", ");
+            let all = actions::ACTIONS.join(", ");
             format!("  - {{resource: {r}, actions: [{all}], effect: allow}}\n")
         })
         .collect();
@@ -1583,7 +1589,7 @@ fn a_query_the_daemon_would_read_differently_is_denied() {
 /// A proxy that allows every container create, in front of a fake daemon that answers `_ping`
 /// (the CLI gives up without it) and fails anything else with "fake daemon got ...".
 /// So a create the guard lets through never reaches the real daemon.
-/// `extra` is appended to the config, for `bind_paths`.
+/// `extra` is appended to the policy, for `bind_paths`.
 fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
     use std::io::{Read, Write};
     let socket = std::env::temp_dir().join(format!("{}-fake.sock", prefix()));
@@ -1626,7 +1632,7 @@ fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
         &format!("rules: [{{resource: container, actions: [create], effect: allow}}]\n{extra}"),
         &[("DOCKER_SOCKET", socket.as_os_str())],
     );
-    proxy.temp.push(Temp(socket));
+    proxy.fake_socket = Some(Temp(socket));
     proxy
 }
 
