@@ -1,6 +1,218 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::config::{Config, Effect, Resource};
+use regex::Regex;
+use serde::Deserialize;
+
+mod actions;
+pub use actions::ACTIONS;
+
+/// What each alias expands to. `delete` is both a verb and an alias. `prune` is in no alias
+/// because it removes resources without naming them, so name rules can't protect them.
+const ALIASES: &[(&str, &[&str])] = &[
+    (
+        "read",
+        &[
+            "list",
+            "inspect",
+            "logs",
+            "stats",
+            "top",
+            "archive-read",
+            "info",
+            "events",
+            "df",
+            "wait",
+        ],
+    ),
+    (
+        "write",
+        &[
+            "create",
+            "start",
+            "stop",
+            "restart",
+            "kill",
+            "pause",
+            "unpause",
+            "rename",
+            "update",
+            "archive-write",
+            "pull",
+            "push",
+            "tag",
+            "build",
+            "connect",
+            "disconnect",
+        ],
+    ),
+    ("delete", &["delete"]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resource {
+    Container,
+    Image,
+    Volume,
+    Network,
+    System,
+}
+
+impl Resource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Resource::Container => "container",
+            Resource::Image => "image",
+            Resource::Volume => "volume",
+            Resource::Network => "network",
+            Resource::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug)]
+pub struct Rule {
+    pub resource: Resource,
+    pub actions: Vec<String>,
+    /// Full-match regex, compiled as `^(?:...)$`. `None` matches any name.
+    pub name: Option<Regex>,
+    /// Exact key, full-match value regex. Every pair must match.
+    pub labels: Vec<(String, Regex)>,
+    pub effect: Effect,
+    /// How the rule reads in the policy, used in deny messages.
+    pub text: String,
+}
+
+#[derive(Debug)]
+pub struct Policy {
+    pub rules: Vec<Rule>,
+    /// Host paths container create may bind mount. Empty by default.
+    pub bind_paths: Vec<BindPath>,
+}
+
+#[derive(Debug)]
+pub struct BindPath {
+    /// Full-match regex on the cleaned source path.
+    pub path: Regex,
+    /// Whether the bind may be read-write. Read-only by default.
+    pub rw: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPolicy {
+    #[serde(default)]
+    rules: Vec<RawRule>,
+    #[serde(default)]
+    bind_paths: Vec<RawBindPath>,
+}
+
+/// A regex, or `{path: <regex>, rw: true}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawBindPath {
+    Path(String),
+    Entry(BindEntry),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindEntry {
+    path: String,
+    #[serde(default)]
+    rw: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    resource: Resource,
+    actions: Vec<String>,
+    name: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    effect: Effect,
+}
+
+pub fn parse(yaml: &str) -> Result<Policy, String> {
+    let raw: RawPolicy = serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?;
+    let rules = raw
+        .rules
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| compile(i + 1, r))
+        .collect::<Result<_, _>>()?;
+    let bind_paths = raw
+        .bind_paths
+        .into_iter()
+        .map(|p| {
+            let (p, rw) = match p {
+                RawBindPath::Path(p) => (p, false),
+                RawBindPath::Entry(e) => (e.path, e.rw),
+            };
+            let path = full_match(&p).map_err(|e| format!("bad bind_paths regex: {e}"))?;
+            Ok(BindPath { path, rw })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Policy { rules, bind_paths })
+}
+
+/// Compiles `p` to match whole strings only.
+fn full_match(p: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&format!("^(?:{p})$"))
+}
+
+fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
+    let mut actions = Vec::new();
+    for a in &r.actions {
+        match ALIASES.iter().find(|(alias, _)| alias == a) {
+            Some((_, verbs)) => actions.extend(verbs.iter().map(|v| v.to_string())),
+            None if ACTIONS.contains(&a.as_str()) => actions.push(a.clone()),
+            None => return Err(format!("rule {n}: unknown action {a:?}")),
+        }
+    }
+    let full =
+        |p: &str, what: &str| full_match(p).map_err(|e| format!("rule {n}: bad {what} regex: {e}"));
+    let name = r.name.as_deref().map(|p| full(p, "name")).transpose()?;
+    let labels = r
+        .labels
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), full(v, &format!("label {k}"))?)))
+        .collect::<Result<_, String>>()?;
+    let mut text = format!(
+        "rule {n} ({} {} [{}]",
+        if r.effect == Effect::Allow {
+            "allow"
+        } else {
+            "deny"
+        },
+        r.resource.as_str(),
+        r.actions.join(", ")
+    );
+    if let Some(p) = &r.name {
+        text += &format!(" name={p}");
+    }
+    if !r.labels.is_empty() {
+        let pairs: Vec<String> = r.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        text += &format!(" labels={{{}}}", pairs.join(", "));
+    }
+    text += ")";
+    Ok(Rule {
+        resource: r.resource,
+        actions,
+        name,
+        labels,
+        effect: r.effect,
+        text,
+    })
+}
 
 /// A resolved target: the real name and labels rules are checked against.
 #[derive(Debug, Clone)]
@@ -52,7 +264,7 @@ impl Decision {
 
 /// `targets` are what to check. Empty means the request has no target (e.g. list).
 /// Any matching deny wins, then every target needs a matching allow, else deny.
-pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
+pub fn decide(req: &Request, targets: &[Target], policy: &Policy) -> Decision {
     let names: Vec<Option<&Target>> = if targets.is_empty() {
         vec![None]
     } else {
@@ -60,7 +272,7 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
     };
     let first = |effect: Effect, t: Option<&Target>| {
         let name = t.map(|t| t.name.strip_prefix('/').unwrap_or(&t.name));
-        config.rules.iter().enumerate().find(|(_, r)| {
+        policy.rules.iter().enumerate().find(|(_, r)| {
             r.effect == effect
                 && r.resource == req.resource
                 && r.actions.iter().any(|a| a == req.action)
@@ -109,7 +321,6 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
 mod tests {
     use super::*;
     use crate::classify::{Classified, classify};
-    use crate::config::parse;
     use hyper::Method;
 
     const POLICY: &str = r#"
@@ -124,19 +335,19 @@ rules:
 "#;
 
     fn check(policy: &str, action: &'static str, target: Option<&str>) -> Decision {
-        let config = parse(policy).unwrap();
+        let policy = parse(policy).unwrap();
         let req = Request {
             resource: Resource::Container,
             action,
             target: target.map(String::from),
         };
         let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
-        decide(&req, &targets, &config)
+        decide(&req, &targets, &policy)
     }
 
     #[test]
     fn label_rules() {
-        let config = parse(
+        let policy = parse(
             r#"
 rules:
   - {resource: container, actions: [delete], effect: allow}
@@ -165,7 +376,7 @@ rules:
                 name: "anything".into(),
                 labels: labels.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
             };
-            let d = decide(&req, &[t], &config);
+            let d = decide(&req, &[t], &policy);
             assert_eq!(d.allow, !denied, "{labels:?}: {}", d.reason);
         }
         let d = decide(
@@ -174,7 +385,7 @@ rules:
                 name: "x".into(),
                 labels: [("env".into(), "prod".into())].into(),
             }],
-            &config,
+            &policy,
         );
         assert_eq!(
             d.reason,
@@ -271,7 +482,7 @@ rules:
         for &(alias, verbs) in sets {
             let policy =
                 format!("rules: [{{resource: container, actions: [{alias}], effect: allow}}]");
-            for &action in crate::config::ACTIONS.iter().chain(verbs) {
+            for &action in ACTIONS.iter().chain(verbs) {
                 let d = check(&policy, action, Some("x"));
                 assert_eq!(
                     d.allow,
@@ -285,7 +496,7 @@ rules:
 
     #[test]
     fn example_policy_allows_crud_except_on_deployment_resources() {
-        let config = parse(include_str!("../example/config.yaml")).unwrap();
+        let policy = parse(include_str!("../example/config.yaml")).unwrap();
         let allowed = |resource, action, target: Option<&str>| {
             let req = Request {
                 resource,
@@ -293,7 +504,7 @@ rules:
                 target: target.map(String::from),
             };
             let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
-            decide(&req, &targets, &config).allow
+            decide(&req, &targets, &policy).allow
         };
         use Resource::*;
         for (resource, action, target, want) in [
@@ -341,7 +552,7 @@ rules:
 
     #[test]
     fn multi_target_requests_need_every_target_allowed() {
-        let config = parse(
+        let policy = parse(
             r#"
 rules:
   - {resource: image, actions: [inspect, create], effect: allow}
@@ -362,10 +573,10 @@ rules:
         let d = decide(
             &inspect,
             &tags(&["app:latest", "deployment-app:v2"]),
-            &config,
+            &policy,
         );
         assert_eq!((d.allow, d.rule), (false, Some(2)), "{}", d.reason);
-        let d = decide(&inspect, &tags(&["app:latest", "other:1"]), &config);
+        let d = decide(&inspect, &tags(&["app:latest", "other:1"]), &policy);
         assert!(d.allow, "{}", d.reason);
 
         // rename and commit: every check the classifier makes must allow
@@ -375,7 +586,7 @@ rules:
             };
             checks.into_iter().all(|(r, t)| {
                 let t = t.unwrap_or_else(|| Target::named(r.target.clone().unwrap()));
-                decide(&r, &[t], &config).allow
+                decide(&r, &[t], &policy).allow
             })
         };
         assert!(allowed("/containers/app/rename", "name=new"));

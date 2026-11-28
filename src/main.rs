@@ -1,6 +1,5 @@
 mod audit;
 mod classify;
-mod config;
 mod guard;
 mod policy;
 mod proxy;
@@ -18,10 +17,10 @@ async fn main() {
     let listen = var("PROXY_LISTEN").unwrap_or_else(|_| "0.0.0.0:2375".into());
     let socket = var("DOCKER_SOCKET").unwrap_or_else(|_| "/var/run/docker.sock".into());
 
-    let config = std::fs::read_to_string(&path)
+    let policy = std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
-        .and_then(|s| config::parse(&s));
-    let config = config.unwrap_or_else(|e| {
+        .and_then(|s| policy::parse(&s));
+    let policy = policy.unwrap_or_else(|e| {
         eprintln!("invalid config {path}: {e}");
         exit(1)
     });
@@ -37,5 +36,5 @@ async fn main() {
         "{}",
         serde_json::json!({ "level": "info", "msg": "listening", "addr": addr })
     );
-    proxy::serve(listener, Arc::new(config), Arc::new(socket.into())).await
+    proxy::serve(listener, Arc::new(policy), Arc::new(socket.into())).await
 }

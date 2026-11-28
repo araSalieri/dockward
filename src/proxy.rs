@@ -14,8 +14,7 @@ use tokio::net::TcpListener;
 
 use crate::audit;
 use crate::classify::{Classified, body_checks, classify};
-use crate::config::Config;
-use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
+use crate::policy::{Decision, Policy, Request as PolicyRequest, Target, decide};
 use crate::resolve::{resolve, send};
 
 type Body = Either<Incoming, Full<Bytes>>;
@@ -23,14 +22,14 @@ type Body = Either<Incoming, Full<Bytes>>;
 /// Create, exec and connect bodies are small JSON documents.
 const MAX_BODY: usize = 1 << 20;
 
-pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathBuf>) {
+pub async fn serve(listener: TcpListener, policy: Arc<Policy>, socket: Arc<PathBuf>) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let (config, socket) = (config.clone(), socket.clone());
+        let (policy, socket) = (policy.clone(), socket.clone());
         tokio::spawn(async move {
-            let svc = service_fn(move |req| handle(req, config.clone(), socket.clone()));
+            let svc = service_fn(move |req| handle(req, policy.clone(), socket.clone()));
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
                 .with_upgrades()
@@ -41,7 +40,7 @@ pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathB
 
 async fn handle(
     req: Request<Incoming>,
-    config: Arc<Config>,
+    policy: Arc<Policy>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
     let req = req.map(Either::Left);
@@ -91,19 +90,19 @@ async fn handle(
             ),
         ),
         Classified::Checked(r) => {
-            let d = check(&r, None, &config, &socket).await;
+            let d = check(&r, None, &policy, &socket).await;
             (Some(r), d)
         }
         Classified::WithBody(r) => {
             match body
                 .expect("body read for WithBody")
-                .and_then(|b| body_checks(r.clone(), &b, &config.bind_paths))
+                .and_then(|b| body_checks(r.clone(), &b, &policy.bind_paths))
             {
                 Err(e) => (Some(r), Decision::deny(format!("denied: {e}"))),
-                Ok(checks) => check_each(checks, &config, &socket).await,
+                Ok(checks) => check_each(checks, &policy, &socket).await,
             }
         }
-        Classified::All(checks) => check_each(checks, &config, &socket).await,
+        Classified::All(checks) => check_each(checks, &policy, &socket).await,
         Classified::Denied(reason) => (None, Decision::deny(reason)),
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
@@ -139,7 +138,7 @@ async fn handle(
 async fn check(
     r: &PolicyRequest,
     given: Option<Target>,
-    config: &Config,
+    policy: &Policy,
     socket: &Path,
 ) -> Decision {
     let targets = match (given, &r.target) {
@@ -153,7 +152,7 @@ async fn check(
                 .iter()
                 .map(|t| t.name.trim_start_matches('/').into())
                 .collect(),
-            ..decide(r, &t, config)
+            ..decide(r, &t, policy)
         },
         Err(e) => Decision::deny(format!(
             "denied: cannot look up {}: {e}",
@@ -166,13 +165,13 @@ async fn check(
 /// Returns that deny, or the first allow, with the request it is about.
 async fn check_each(
     checks: Vec<(PolicyRequest, Option<Target>)>,
-    config: &Config,
+    policy: &Policy,
     socket: &Path,
 ) -> (Option<PolicyRequest>, Decision) {
     let mut first = None;
     let mut denied = None;
     for (r, given) in checks {
-        let d = check(&r, given, config, socket).await;
+        let d = check(&r, given, policy, socket).await;
         if !d.allow {
             denied = Some((r, d));
             break;
