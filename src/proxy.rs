@@ -14,9 +14,9 @@ use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
 use crate::classify::{Classified, body_checks, classify};
-use crate::config::{Config, Resource};
+use crate::config::Config;
 use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
-use crate::resolve::{deleted_tags, resolve};
+use crate::resolve::resolve;
 
 type Body = Either<Incoming, Full<Bytes>>;
 
@@ -181,13 +181,7 @@ async fn check(
     let targets = match (given, &r.target) {
         (Some(t), _) => Ok(vec![t]),
         (None, None) => Ok(Vec::new()),
-        (None, Some(id)) => resolve(socket, r.resource, id).await.map(|t| {
-            if (r.resource, r.action) == (Resource::Image, "delete") {
-                deleted_tags(id, t)
-            } else {
-                t
-            }
-        }),
+        (None, Some(id)) => resolve(socket, r, id).await,
     };
     match targets {
         Ok(t) => decide(r, &t, config),

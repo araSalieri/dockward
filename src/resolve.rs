@@ -10,12 +10,13 @@ use tokio::net::UnixStream;
 
 use crate::classify::image_ref;
 use crate::config::Resource;
-use crate::policy::Target;
+use crate::policy::{Request as PolicyRequest, Target};
 
 /// Turns the identifier in a request (name, full ID or ID prefix) into the names and labels rules check,
 /// by calling inspect on the daemon. A 404 falls back to the identifier as written.
 /// Any other failure is an error, and the caller denies the request.
-pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<Target>, String> {
+pub async fn resolve(socket: &Path, r: &PolicyRequest, id: &str) -> Result<Vec<Target>, String> {
+    let resource = r.resource;
     let (path, labels) = match resource {
         Resource::Container => (format!("/containers/{id}/json"), "/Config/Labels"),
         Resource::Volume => (format!("/volumes/{id}"), "/Labels"),
@@ -44,6 +45,9 @@ pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<
             let tags: Option<Vec<String>> =
                 serde_json::from_value(v["RepoTags"].clone()).map_err(|e| e.to_string())?;
             match tags {
+                Some(tags) if !tags.is_empty() && r.action == "delete" => {
+                    deleted_tags(id, v["Id"].as_str().unwrap_or(""), tags)
+                }
                 Some(tags) if !tags.is_empty() => tags,
                 _ => vec![id.to_string()],
             }
@@ -60,10 +64,18 @@ pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<
 }
 
 /// Deleting one tag of an image by its name only removes that tag, so only that tag is checked.
-/// By ID or digest the whole image may go, so every tag is.
-pub fn deleted_tags(id: &str, tags: Vec<Target>) -> Vec<Target> {
+/// By ID or digest the whole image may go, so every tag is. The daemon deletes by ID whenever
+/// the reference is a prefix of the image ID, even if it also names a tag.
+fn deleted_tags(id: &str, image_id: &str, tags: Vec<String>) -> Vec<String> {
     let named = image_ref(id);
-    match tags.iter().find(|t| t.name == named && !id.contains('@')) {
+    let id_prefix = image_id.starts_with(id)
+        || image_id
+            .strip_prefix("sha256:")
+            .is_some_and(|i| i.starts_with(id));
+    match tags
+        .iter()
+        .find(|t| **t == named && !id.contains('@') && !id_prefix)
+    {
         Some(t) => vec![t.clone()],
         None => tags,
     }

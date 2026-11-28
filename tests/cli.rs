@@ -1419,6 +1419,35 @@ rules:
 }
 
 #[test]
+fn rmi_by_a_tag_that_is_an_id_prefix_checks_every_tag() {
+    let p = prefix();
+    let deployment = format!("{p}-deployment-app:v2");
+    let mut guard = Images::build(std::slice::from_ref(&deployment));
+    // The daemon deletes by ID when the reference is a prefix of the image ID, whatever tag it names.
+    let hex = Images::id(&deployment)[7..19].to_string();
+    guard.0.push(format!("{hex}:latest"));
+    let out = Command::new("docker")
+        .args(["tag", &deployment, &hex])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [delete], name: "[0-9a-f]{{12}}:latest", effect: allow}}
+  - {{resource: image, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let out = proxy.docker(&["rmi", "-f", &hex]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(Images::exists(&deployment));
+}
+
+#[test]
 fn pull_follows_name_rules() {
     let p = prefix();
     // Pull busybox by the digest it already has, so the test changes nothing on the daemon.
