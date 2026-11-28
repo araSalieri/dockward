@@ -46,7 +46,16 @@ async fn handle(
 ) -> Result<Response<Body>, Infallible> {
     let req = req.map(Either::Left);
     let path = req.uri().path().to_string();
-    let classified = classify(req.method(), &path);
+    let classified = classify(req.method(), &path, req.uri().query());
+    // The daemon lets form body params override the query string the rules saw. The CLI never sends forms.
+    let form = req.headers().get_all(CONTENT_TYPE).iter().any(|v| {
+        v.to_str().map_or(true, |v| {
+            let media = v.split(';').next().unwrap_or("").trim();
+            ["application/x-www-form-urlencoded", "multipart/form-data"]
+                .iter()
+                .any(|f| media.eq_ignore_ascii_case(f))
+        })
+    });
     let (mut req, body) = match classified {
         Classified::WithBody(_) => {
             let (parts, b) = req.into_parts();
@@ -61,6 +70,14 @@ async fn handle(
         _ => (req, None),
     };
     let (checked, decision) = match classified {
+        _ if form => (
+            None,
+            Decision {
+                allow: false,
+                rule: None,
+                reason: "denied: form bodies are not allowed".into(),
+            },
+        ),
         Classified::Open => (
             None,
             Decision {
@@ -112,22 +129,10 @@ async fn handle(
                         reason: format!("denied: {e}"),
                     },
                 ),
-                Ok(checks) => {
-                    let mut first = None;
-                    let mut denied = None;
-                    for (r, given) in checks {
-                        let d = check(&r, given, &config, &socket).await;
-                        if !d.allow {
-                            denied = Some((r, d));
-                            break;
-                        }
-                        first.get_or_insert((r, d));
-                    }
-                    let (r, d) = denied.or(first).expect("at least one check");
-                    (Some(r), d)
-                }
+                Ok(checks) => check_each(checks, &config, &socket).await,
             }
         }
+        Classified::All(checks) => check_each(checks, &config, &socket).await,
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
     if !decision.allow {
@@ -175,6 +180,27 @@ async fn check(
             reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
         },
     }
+}
+
+/// Applies each check in turn and stops at the first deny.
+/// Returns that deny, or the first allow, with the request it is about.
+async fn check_each(
+    checks: Vec<(PolicyRequest, Option<Target>)>,
+    config: &Config,
+    socket: &Path,
+) -> (Option<PolicyRequest>, Decision) {
+    let mut first = None;
+    let mut denied = None;
+    for (r, given) in checks {
+        let d = check(&r, given, config, socket).await;
+        if !d.allow {
+            denied = Some((r, d));
+            break;
+        }
+        first.get_or_insert((r, d));
+    }
+    let (r, d) = denied.or(first).expect("at least one check");
+    (Some(r), d)
 }
 
 /// Buffers the exec create body and rejects `Privileged`, whatever the rules say.

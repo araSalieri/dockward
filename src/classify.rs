@@ -4,7 +4,7 @@ use hyper::Method;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::config::Resource;
+use crate::config::{ACTIONS, Resource};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -18,9 +18,12 @@ pub enum Classified {
     Checked(Request),
     /// Needs the JSON body for more targets: see [`body_checks`].
     WithBody(Request),
+    /// Every check must allow. A `Some` target is checked as given, `None` means look it up.
+    /// Rename needs `rename` on the current name and `create` on the new one.
+    All(Vec<(Request, Option<Target>)>),
 }
 
-pub fn classify(method: &Method, path: &str) -> Classified {
+pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified {
     // The daemon decodes the path, so `deployment%2Dx` would dodge name rules. Docker names never need it.
     // The daemon redirects `//`, `/./` and `/../` to the cleaned path, which the classifier never saw.
     if path.contains('%') || path.contains("//") || path.split('/').any(|s| s == "." || s == "..") {
@@ -43,6 +46,39 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
+        // The name is in the query, the labels in the body.
+        ("POST", ["containers", "create"]) => match name_param(query) {
+            Ok(name) => with_body(Resource::Container, "create", name),
+            Err(()) => Classified::Unknown,
+        },
+        ("POST", ["containers", id, "rename"]) => match name_param(query) {
+            Ok(Some(new)) => Classified::All(vec![
+                (request(Resource::Container, "rename", Some(id)), None),
+                (
+                    request(Resource::Container, "create", Some(new)),
+                    Some(Target {
+                        name: new.into(),
+                        labels: HashMap::new(),
+                    }),
+                ),
+            ]),
+            _ => Classified::Unknown,
+        },
+        (
+            "POST",
+            [
+                "containers",
+                id,
+                action @ ("start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "update"
+                | "wait"),
+            ],
+        )
+        | ("GET", ["containers", id, action @ ("top" | "stats")]) => ACTIONS
+            .iter()
+            .find(|a| *a == action)
+            .map_or(Classified::Unknown, |a| {
+                checked(Resource::Container, a, Some(id))
+            }),
         // Exec follow-ups by exec ID: the exec was checked when it was created.
         ("POST", ["exec", _, "start" | "resize"]) | ("GET", ["exec", _, "json"]) => {
             Classified::Open
@@ -90,6 +126,28 @@ pub fn classify(method: &Method, path: &str) -> Classified {
     }
 }
 
+/// The `name` query param. `Err` when a key is encoded, `name` is repeated, or its value is not a
+/// plain Docker name, since the daemon could then read a different name than the rules saw.
+fn name_param(query: Option<&str>) -> Result<Option<&str>, ()> {
+    let mut found = None;
+    for pair in query.unwrap_or("").split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k.contains(['%', '+']) {
+            return Err(());
+        }
+        if k == "name" {
+            let plain = v
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-/".contains(&c));
+            if found.is_some() || !plain {
+                return Err(());
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
 /// Drops an API version prefix like `/v1.45`.
 fn strip_version(path: &str) -> &str {
     let is_version = |v: &str| {
@@ -110,7 +168,7 @@ fn strip_version(path: &str) -> &str {
 
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
-/// Create checks the `Name` and `Labels` in the body; network connect and disconnect also check `Container`.
+/// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
 pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
     let Strict(v) = serde_json::from_slice(body).map_err(|e| format!("bad request body: {e}"))?;
     if r.action == "create" {
@@ -122,6 +180,7 @@ pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Targe
             return Err("volume DriverOpts are always denied".into());
         }
         let name = match field(&v, "Name")? {
+            _ if r.resource == Resource::Container => r.target.as_deref().unwrap_or(""),
             None => "",
             Some(n) => n.as_str().ok_or("Name is not a string")?,
         };

@@ -1079,3 +1079,263 @@ fn unclean_paths_are_denied() {
         assert!(resp.starts_with("HTTP/1.1 403"), "{path}: {resp}");
     }
 }
+
+#[test]
+fn lifecycle_verbs_follow_their_rules() {
+    let p = prefix();
+    let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
+    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    for name in [&deployment, &scratch] {
+        let out = Command::new("docker")
+            .args(["run", "-d", "--name", name, "busybox", "sleep", "300"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "run {name}: {}", stderr(&out));
+    }
+    let verbs = "[start, stop, restart, kill, pause, unpause, update, top, stats, wait]";
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: {verbs}, effect: allow}}
+  - {{resource: container, actions: {verbs}, name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    // in an order that works on a running container
+    let commands: &[&[&str]] = &[
+        &["top"],
+        &["stats", "--no-stream"],
+        &["pause"],
+        &["unpause"],
+        &["update", "--restart", "no"],
+        &["restart", "-t", "0"],
+        &["stop", "-t", "0"],
+        &["start"],
+        &["kill"],
+        &["wait"],
+    ];
+    for cmd in commands {
+        let run = |name: &str| proxy.docker(&[*cmd, &[name][..]].concat());
+        let out = run(&deployment);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{cmd:?} {deployment}: {}",
+            stderr(&out)
+        );
+        let out = run(&scratch);
+        assert!(out.status.success(), "{cmd:?} {scratch}: {}", stderr(&out));
+    }
+
+    // a verb no rule names stays denied
+    let proxy = Proxy::start("rules: [{resource: container, actions: [start], effect: allow}]");
+    let out = proxy.docker(&["stop", &scratch]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows container stop"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn create_and_run_are_denied_for_a_protected_name() {
+    let p = prefix();
+    let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
+    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [create], effect: allow}}
+  - {{resource: container, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    for cmd in [&["create"][..], &["run", "-d"]] {
+        let out = proxy.docker(&[cmd, &["--name", &deployment, "busybox", "true"]].concat());
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{cmd:?}: {}",
+            stderr(&out)
+        );
+        assert!(!Containers::exists(&deployment));
+    }
+    let out = proxy.docker(&["create", "--name", &scratch, "busybox", "true"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Containers::exists(&scratch));
+}
+
+#[test]
+fn create_with_a_protected_label_is_denied() {
+    let p = prefix();
+    let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
+    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [create], effect: allow}
+  - {resource: container, actions: [create], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+    let create = |name: Option<&str>, env: &str| {
+        let label = format!("env={env}");
+        let mut args = vec!["create", "--label", &label];
+        if let Some(name) = name {
+            args.extend(["--name", name]);
+        }
+        let out = proxy.docker(&[&args[..], &["busybox", "true"]].concat());
+        if name.is_none() && out.status.success() {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let _ = Command::new("docker").args(["rm", "-f", &id]).output();
+        }
+        out
+    };
+
+    // with or without a name
+    for name in [Some(&prod[..]), None] {
+        let out = create(name, "prod");
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{name:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!Containers::exists(&prod));
+
+    let out = create(Some(&preprod), "preprod");
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn rename_needs_rename_on_the_old_name_and_create_on_the_new_one() {
+    let p = prefix();
+    let [deployment, scratch, tmp, protected, renamed] = [
+        format!("{p}-deployment-x"),
+        format!("{p}-scratch-x"),
+        format!("{p}-tmp"),
+        format!("{p}-deployment-y"),
+        format!("{p}-renamed"),
+    ];
+    let _guard = Containers::create(&[deployment.clone(), scratch.clone()]);
+    let _renamed = Containers(vec![tmp.clone(), protected.clone(), renamed.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [rename, create, delete], effect: allow}}
+  - {{resource: container, actions: [rename, delete], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: container, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    // rename-then-delete fails at the rename
+    let out = proxy.docker(&["rename", &deployment, &tmp]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!proxy.docker(&["rm", &tmp]).status.success());
+    assert!(Containers::exists(&deployment));
+
+    // renaming to a protected name is denied too
+    let out = proxy.docker(&["rename", &scratch, &protected]);
+    assert!(
+        stderr(&out).contains("denied by rule 3"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(Containers::exists(&scratch));
+
+    let out = proxy.docker(&["rename", &scratch, &renamed]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Containers::exists(&renamed));
+}
+
+#[test]
+fn form_bodies_are_rejected() {
+    use std::io::{Read, Write};
+    let p = prefix();
+    let [scratch, ok, sneaky] = [
+        format!("{p}-scratch-x"),
+        format!("{p}-ok"),
+        format!("{p}-sneaky"),
+    ];
+    let _guard = Containers::create(std::slice::from_ref(&scratch));
+    let _renamed = Containers(vec![ok.clone(), sneaky.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [rename, create], name: "{p}-(scratch-x|ok)", effect: allow}}
+"#
+    ));
+    // The daemon lets a form body override the query, so this would rename to `sneaky`.
+    for content_type in [
+        "application/x-www-form-urlencoded",
+        "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+        "multipart/form-data; boundary=x",
+    ] {
+        let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+        let body = format!("name={sneaky}");
+        write!(
+            conn,
+            "POST /v1.45/containers/{scratch}/rename?name={ok} HTTP/1.1\r\nHost: docker\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{content_type}: {resp}");
+        assert!(resp.contains("form"), "{resp}");
+        assert!(Containers::exists(&scratch));
+    }
+}
+
+#[test]
+fn create_body_is_read_the_way_the_daemon_reads_it() {
+    let p = prefix();
+    let name = format!("{p}-x");
+    let _guard = Containers(vec![name.clone()]);
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [create], effect: allow}
+  - {resource: container, actions: [create], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+    let path = format!("/v1.45/containers/create?name={name}");
+    // (body, what the 403 says)
+    let cases = [
+        // Go matches field names case-insensitively, also folding `ſ` to `s`
+        (
+            r#"{"Image":"busybox","labels":{"env":"prod"}}"#,
+            "must be spelled",
+        ),
+        (
+            r#"{"Image":"busybox","Labelſ":{"env":"prod"}}"#,
+            "must be spelled",
+        ),
+        // and lets a repeated key win or merge, at any level
+        (
+            r#"{"Image":"busybox","Labels":{},"Labels":{"env":"prod"}}"#,
+            "repeated key",
+        ),
+        (
+            r#"{"Image":"busybox","LABELS":{},"labels":{"env":"prod"}}"#,
+            "repeated key",
+        ),
+        (
+            r#"{"Image":"busybox","HostConfig":{"Privileged":false,"privileged":true}}"#,
+            "repeated key",
+        ),
+        ("not json", "bad request body"),
+    ];
+    for (body, reason) in cases {
+        let resp = raw_request(&proxy.addr, "POST", &path, body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
+        assert!(resp.contains(reason), "{body}: {resp}");
+        assert!(!Containers::exists(&name), "{body}");
+    }
+    let resp = raw_request(
+        &proxy.addr,
+        "POST",
+        &path,
+        r#"{"Image":"busybox","Labels":{"env":"preprod"}}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 201"), "{resp}");
+}

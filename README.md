@@ -47,7 +47,46 @@ rules:
 - `docker exec --privileged` is always denied. Exec start, resize and inspect by exec ID need no rule, because the exec was checked when it was created.
 - `_ping` and `version` are always allowed. Endpoints the proxy doesn't map to an action yet are denied.
 
-Actions: `list`, `inspect`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `delete`, `rename`, `update`, `exec`, `attach`, `logs`, `stats`, `top`, `archive-read`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `prune`, `connect`, `disconnect`, `info`, `events`, `df`.
+## Actions
+
+A rule's `actions` list takes verbs and aliases. A config with an unknown action fails to start.
+
+### Verbs
+
+| Verb | What it covers |
+| --- | --- |
+| `list` | `docker ps`, `docker image ls`, `docker volume ls`, `docker network ls` |
+| `inspect` | `docker inspect` |
+| `create` | `docker create` and `docker run` (checked against the `--name` and `--label`s requested), the new name in `docker rename`, the new image name in `docker commit` |
+| `start`, `stop`, `restart`, `kill`, `pause`, `unpause` | the matching `docker` commands |
+| `delete` | `docker rm`, `docker rmi`, `docker volume rm`, `docker network rm` |
+| `rename` | the current name in `docker rename` |
+| `update` | `docker update` |
+| `exec` | `docker exec` |
+| `attach` | `docker attach` |
+| `logs` | `docker logs` |
+| `stats` | `docker stats` |
+| `top` | `docker top` |
+| `wait` | `docker wait`, and every `docker run` (it waits for the exit code) |
+| `archive-read` | `docker cp` out of a container |
+| `archive-write` | `docker cp` into a container |
+| `commit` | `docker commit` |
+| `pull`, `push`, `tag`, `build` | the matching image commands (`build` is checked against its `-t` tag) |
+| `prune` | `docker container prune`, `docker image prune` and so on |
+| `connect`, `disconnect` | `docker network connect` and `disconnect` |
+| `info`, `events`, `df` | `docker info`, `docker events`, `docker system df` (resource `system`) |
+
+`docker rename old new` needs `rename` allowed on `old` and `create` allowed on `new`, so a protected container can't be renamed and then deleted, and nothing can be renamed to a protected name.
+
+### Aliases
+
+| Alias | Expands to |
+| --- | --- |
+| `read` | `list`, `inspect`, `logs`, `stats`, `top`, `archive-read`, `info`, `events`, `df`, `wait` |
+| `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
+| `delete` | `delete` |
+
+`exec`, `attach` and `prune` are in no alias, so they must be named in a rule. `exec` and `attach` give a shell or the main process's input. `prune` removes resources without naming them, so name and label rules can't protect anything from it. Note that `docker run` without `-d` attaches to the container, so it needs `attach` as well as `create`, `start` and `wait`.
 
 ## Environment variables
 

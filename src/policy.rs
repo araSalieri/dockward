@@ -70,7 +70,8 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
                         "denied: no rule allows {} {}{}",
                         req.resource.as_str(),
                         req.action,
-                        name.map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                        name.filter(|t| !t.name.is_empty())
+                            .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
                             .unwrap_or_default()
                     ),
                 };
@@ -211,6 +212,63 @@ rules:
     }
 
     #[test]
+    fn aliases_expand_to_fixed_verb_sets() {
+        let sets: &[(&str, &[&str])] = &[
+            (
+                "read",
+                &[
+                    "list",
+                    "inspect",
+                    "logs",
+                    "stats",
+                    "top",
+                    "archive-read",
+                    "info",
+                    "events",
+                    "df",
+                    "wait",
+                ],
+            ),
+            (
+                "write",
+                &[
+                    "create",
+                    "start",
+                    "stop",
+                    "restart",
+                    "kill",
+                    "pause",
+                    "unpause",
+                    "rename",
+                    "update",
+                    "archive-write",
+                    "commit",
+                    "pull",
+                    "push",
+                    "tag",
+                    "build",
+                    "connect",
+                    "disconnect",
+                ],
+            ),
+            ("delete", &["delete"]),
+        ];
+        for &(alias, verbs) in sets {
+            let policy =
+                format!("rules: [{{resource: container, actions: [{alias}], effect: allow}}]");
+            for &action in crate::config::ACTIONS.iter().chain(verbs) {
+                let d = check(&policy, action, Some("x"));
+                assert_eq!(
+                    d.allow,
+                    verbs.contains(&action),
+                    "{alias} {action}: {}",
+                    d.reason
+                );
+            }
+        }
+    }
+
+    #[test]
     fn example_policy_allows_crud_except_on_deployment_containers() {
         let config = parse(include_str!("../example/config.yaml")).unwrap();
         let allowed = |resource, action, target: Option<&str>| {
@@ -236,6 +294,7 @@ rules:
             (Container, "exec", Some("scratch"), true),
             (Container, "inspect", Some("deployment-api"), true),
             (Container, "logs", Some("deployment-api"), true),
+            (Container, "wait", Some("deployment-api"), true),
             (Container, "delete", Some("deployment-api"), false),
             (Container, "create", Some("deployment-api"), false),
             (Container, "exec", Some("deployment-api"), false),
