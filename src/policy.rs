@@ -1,4 +1,13 @@
+use std::collections::HashMap;
+
 use crate::config::{Config, Effect, Resource};
+
+/// A resolved target: the real name and labels rules are checked against.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub name: String,
+    pub labels: HashMap<String, String>,
+}
 
 /// What the classifier saw in a request that rules can check.
 #[derive(Debug, Clone)]
@@ -17,18 +26,16 @@ pub struct Decision {
     pub reason: String,
 }
 
-/// `targets` are the names to check. Empty means the request has no target (e.g. list).
+/// `targets` are what to check. Empty means the request has no target (e.g. list).
 /// Any matching deny wins, then every target needs a matching allow, else deny.
-pub fn decide(req: &Request, targets: &[String], config: &Config) -> Decision {
-    let names: Vec<Option<&str>> = if targets.is_empty() {
+pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
+    let names: Vec<Option<&Target>> = if targets.is_empty() {
         vec![None]
     } else {
-        targets
-            .iter()
-            .map(|t| Some(t.strip_prefix('/').unwrap_or(t)))
-            .collect()
+        targets.iter().map(Some).collect()
     };
-    let first = |effect: Effect, name: Option<&str>| {
+    let first = |effect: Effect, t: Option<&Target>| {
+        let name = t.map(|t| t.name.strip_prefix('/').unwrap_or(&t.name));
         config.rules.iter().enumerate().find(|(_, r)| {
             r.effect == effect
                 && r.resource == req.resource
@@ -36,6 +43,10 @@ pub fn decide(req: &Request, targets: &[String], config: &Config) -> Decision {
                 && r.name
                     .as_ref()
                     .is_none_or(|re| name.is_some_and(|n| re.is_match(n)))
+                && r.labels.iter().all(|(k, re)| {
+                    t.and_then(|t| t.labels.get(k))
+                        .is_some_and(|v| re.is_match(v))
+                })
         })
     };
     for &name in &names {
@@ -59,7 +70,8 @@ pub fn decide(req: &Request, targets: &[String], config: &Config) -> Decision {
                         "denied: no rule allows {} {}{}",
                         req.resource.as_str(),
                         req.action,
-                        name.map(|n| format!(" on {n}")).unwrap_or_default()
+                        name.map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                            .unwrap_or_default()
                     ),
                 };
             }
@@ -95,8 +107,62 @@ rules:
             action,
             target: target.map(String::from),
         };
-        let targets: Vec<String> = target.into_iter().map(String::from).collect();
+        let targets: Vec<Target> = target
+            .into_iter()
+            .map(|n| Target {
+                name: n.into(),
+                labels: Default::default(),
+            })
+            .collect();
         decide(&req, &targets, &config)
+    }
+
+    #[test]
+    fn label_rules() {
+        let config = parse(
+            r#"
+rules:
+  - {resource: container, actions: [delete], effect: allow}
+  - {resource: container, actions: [delete], labels: {env: "prod|staging"}, effect: deny}
+"#,
+        )
+        .unwrap();
+        let req = Request {
+            resource: Resource::Container,
+            action: "delete",
+            target: Some("x".into()),
+        };
+        // (labels, denied by rule 2)
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[("env", "prod")], true),
+            (&[("env", "staging"), ("team", "a")], true),
+            // the value regex must match the whole value
+            (&[("env", "production")], false),
+            (&[("env", "preprod")], false),
+            // the key must match exactly
+            (&[("ENV", "prod")], false),
+            (&[], false),
+        ];
+        for &(labels, denied) in cases {
+            let t = Target {
+                name: "anything".into(),
+                labels: labels.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            };
+            let d = decide(&req, &[t], &config);
+            assert_eq!(d.allow, !denied, "{labels:?}: {}", d.reason);
+        }
+        let d = decide(
+            &req,
+            &[Target {
+                name: "x".into(),
+                labels: [("env".into(), "prod".into())].into(),
+            }],
+            &config,
+        );
+        assert_eq!(
+            d.reason,
+            "denied by rule 2 (deny container [delete] labels={env=prod|staging})"
+        );
     }
 
     /// (policy, action, target, allowed, deciding rule)

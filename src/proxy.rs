@@ -15,6 +15,7 @@ use crate::audit;
 use crate::classify::{Classified, classify};
 use crate::config::Config;
 use crate::policy::{Decision, decide};
+use crate::resolve::resolve;
 
 type Body = Either<Incoming, Full<Bytes>>;
 
@@ -57,8 +58,18 @@ async fn handle(
             },
         ),
         Classified::Checked(r) => {
-            let targets: Vec<String> = r.target.iter().cloned().collect();
-            let d = decide(&r, &targets, &config);
+            let targets = match &r.target {
+                None => Ok(Vec::new()),
+                Some(id) => resolve(&socket, r.resource, id).await,
+            };
+            let d = match targets {
+                Ok(t) => decide(&r, &t, &config),
+                Err(e) => Decision {
+                    allow: false,
+                    rule: None,
+                    reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
+                },
+            };
             (Some(r), d)
         }
     };
