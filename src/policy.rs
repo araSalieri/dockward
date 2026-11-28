@@ -268,6 +268,56 @@ rules:
     }
 
     #[test]
+    fn example_policy_allows_crud_except_on_deployment_containers() {
+        let config = parse(include_str!("../example/config.yaml")).unwrap();
+        let allowed = |resource, action, target: Option<&str>| {
+            let req = Request {
+                resource,
+                action,
+                target: target.map(String::from),
+            };
+            let targets: Vec<Target> = target
+                .into_iter()
+                .map(|n| Target {
+                    name: n.into(),
+                    labels: Default::default(),
+                })
+                .collect();
+            decide(&req, &targets, &config).allow
+        };
+        use Resource::*;
+        for (resource, action, target, want) in [
+            (Container, "list", None, true),
+            (Container, "create", Some("scratch"), true),
+            (Container, "delete", Some("scratch"), true),
+            (Container, "exec", Some("scratch"), true),
+            (Container, "inspect", Some("deployment-api"), true),
+            (Container, "logs", Some("deployment-api"), true),
+            (Container, "delete", Some("deployment-api"), false),
+            (Container, "create", Some("deployment-api"), false),
+            (Container, "exec", Some("deployment-api"), false),
+            (Container, "stop", Some("deployment-api"), false),
+            (Container, "rename", Some("deployment-api"), false),
+            (Container, "archive-read", Some("deployment-api"), false),
+            // prune has no target, so it could remove stopped deployment containers
+            (Container, "prune", None, false),
+            (Image, "pull", Some("busybox"), true),
+            (Image, "delete", Some("busybox"), true),
+            (Volume, "create", Some("data"), true),
+            (Volume, "delete", Some("data"), true),
+            (Network, "create", Some("net"), true),
+            (Network, "connect", Some("net"), true),
+            (System, "info", None, true),
+        ] {
+            assert_eq!(
+                allowed(resource, action, target),
+                want,
+                "{resource:?} {action} {target:?}"
+            );
+        }
+    }
+
+    #[test]
     fn deny_reason_names_the_rule() {
         let d = check(POLICY, "delete", Some("deployment-x"));
         assert_eq!(
