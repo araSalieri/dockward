@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::config::{ACTIONS, Resource};
-use crate::guard::{create, field, parse};
+use crate::config::{ACTIONS, BindPath, Resource};
+use crate::guard::{create, exec, field, has_opts, parse};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -54,15 +53,15 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
     };
     // A name the request creates (pull, build, a new tag) is checked as written.
     let as_written = |resource, action, name: Option<String>| {
-        let target = name.clone().map(|name| Target {
-            name,
-            labels: HashMap::new(),
-        });
-        (request(resource, action, name.as_deref()), target)
+        (
+            request(resource, action, name.as_deref()),
+            name.as_deref().map(Target::named),
+        )
     };
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
+        ("POST", ["containers", "prune"]) => checked(Resource::Container, "prune", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
         // The name is in the query, the labels in the body.
@@ -75,10 +74,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 (request(Resource::Container, "rename", Some(id)), None),
                 (
                     request(Resource::Container, "create", Some(new)),
-                    Some(Target {
-                        name: new.into(),
-                        labels: HashMap::new(),
-                    }),
+                    Some(Target::named(new)),
                 ),
             ]),
             _ => Classified::Unknown,
@@ -102,7 +98,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         ("POST", ["exec", _, "start" | "resize"]) | ("GET", ["exec", _, "json"]) => {
             Classified::Open
         }
-        ("POST", ["containers", id, "exec"]) => checked(Resource::Container, "exec", Some(id)),
+        ("POST", ["containers", id, "exec"]) => with_body(Resource::Container, "exec", Some(id)),
         // resize comes with attach (and run -it) when the client has a TTY
         ("POST", ["containers", id, "attach" | "resize"]) => {
             checked(Resource::Container, "attach", Some(id))
@@ -126,7 +122,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         }
         // A repository and tag in the query name one image. `None` (both carry a tag) is denied.
         ("POST", ["images", "create"]) => match tagged(get("fromImage"), get("tag")) {
-            // `fromSrc` imports are not covered.
+            // shortcut: `fromSrc` imports (docker import) are denied, map them to an action if a client needs them.
             _ if get("fromImage").is_empty() => Classified::Unknown,
             Some(name) if has_tag(&name) => Classified::All(vec![as_written(
                 Resource::Image,
@@ -158,14 +154,12 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 None => Classified::Unknown,
             }
         }
-        // Commit copies the container's filesystem like export, so it needs `archive-read` too.
+        // Commit copies the container's filesystem like export, so it needs `archive-read`.
         ("POST", ["commit"]) if !get("container").is_empty() => {
-            let container = Some(get("container"));
             match tagged(get("repo"), get("tag")) {
                 Some(new) => Classified::All(vec![
-                    (request(Resource::Container, "commit", container), None),
                     (
-                        request(Resource::Container, "archive-read", container),
+                        request(Resource::Container, "archive-read", Some(get("container"))),
                         None,
                     ),
                     as_written(
@@ -177,8 +171,14 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 None => Classified::Unknown,
             }
         }
-        ("POST", ["build"]) if get("networkmode") == "host" => {
-            Classified::Denied("denied: build with networkmode=host is never allowed".into())
+        // host, another container's network or a named network reach more than the default bridge
+        ("POST", ["build"])
+            if !matches!(get("networkmode"), "" | "default" | "bridge" | "none") =>
+        {
+            Classified::Denied(format!(
+                "denied: build with networkmode={} is never allowed",
+                get("networkmode")
+            ))
         }
         ("POST", ["build"]) => {
             let tags: Vec<_> = q
@@ -327,23 +327,32 @@ fn has_tag(r: &str) -> bool {
 
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
+/// Exec is checked on its container once the body passes the exec guard.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
+/// Container create also checks volume `create` on each named volume it mounts, since mounting a missing one creates it.
 pub fn body_checks(
     r: Request,
     body: &[u8],
-    bind_paths: &[Regex],
+    bind_paths: &[BindPath],
 ) -> Result<Vec<(Request, Option<Target>)>, String> {
     let v = parse(body)?;
-    if r.resource == Resource::Container && r.action == "create" {
-        create(&v, bind_paths)?;
-    }
+    let volumes = match (r.resource, r.action) {
+        (Resource::Container, "create") => create(&v, bind_paths)?,
+        (Resource::Container, "exec") => {
+            exec(&v)?;
+            return Ok(vec![(r, None)]);
+        }
+        _ => Vec::new(),
+    };
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
-        let opts = field(&v, "DriverOpts")?;
-        if r.resource == Resource::Volume
-            && opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new()))
-        {
+        if r.resource == Resource::Volume && has_opts(field(&v, "DriverOpts")?) {
             return Err("volume DriverOpts are always denied".into());
+        }
+        // macvlan, ipvlan and other drivers can reach the host's network
+        let driver = field(&v, "Driver")?.and_then(Value::as_str).unwrap_or("");
+        if r.resource == Resource::Network && !["", "bridge"].contains(&driver) {
+            return Err(format!("network Driver {driver} is never allowed"));
         }
         let name = match field(&v, "Name")? {
             _ if r.resource == Resource::Container => r.target.as_deref().unwrap_or(""),
@@ -362,7 +371,15 @@ pub fn body_checks(
             target: Some(target.name.clone()),
             ..r
         };
-        return Ok(vec![(r, Some(target))]);
+        let volumes = volumes.into_iter().map(|name| {
+            let r = Request {
+                resource: Resource::Volume,
+                action: "create",
+                target: Some(name),
+            };
+            (r, None)
+        });
+        return Ok([(r, Some(target))].into_iter().chain(volumes).collect());
     }
     let container = field(&v, "Container")?
         .and_then(Value::as_str)

@@ -1,26 +1,26 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use regex::Regex;
+use crate::config::BindPath;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// Rejects an exec create body that asks for `Privileged`, whatever the rules say.
-pub fn exec(body: &[u8]) -> Result<(), String> {
-    let v = parse(body)?;
-    if field(&v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
+pub fn exec(v: &Value) -> Result<(), String> {
+    if field(v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
         return Err("privileged exec is never allowed".into());
     }
     Ok(())
 }
 
 /// Rejects a container create body that escapes to the host, whatever the rules say.
-/// The error names the field that caused it.
-pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
+/// The error names the field that caused it. Returns the named volumes it mounts.
+pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<Vec<String>, String> {
     let Some(hc) = field(v, "HostConfig")?.filter(|hc| !hc.is_null()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut volumes = Vec::new();
     let never = |f: &str| Err(format!("HostConfig.{f} is never allowed"));
     // null, false and empty are what the CLI sends when a flag is not used
     let set = |v: &Value| match v {
@@ -29,7 +29,14 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
         _ => true,
     };
     // VolumesFrom mounts everything another container has, which may be the docker socket
-    for f in ["Privileged", "CapAdd", "Devices", "VolumesFrom"] {
+    for f in [
+        "Privileged",
+        "CapAdd",
+        "Devices",
+        "DeviceCgroupRules",
+        "DeviceRequests",
+        "VolumesFrom",
+    ] {
         if field(hc, f)?.is_some_and(set) {
             return never(f);
         }
@@ -41,36 +48,56 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
         }
     }
     // `container:<x>` joins another container's namespaces, which gets around exec rules
-    for f in ["PidMode", "IpcMode", "NetworkMode", "UTSMode"] {
+    for f in [
+        "PidMode",
+        "IpcMode",
+        "NetworkMode",
+        "UTSMode",
+        "CgroupnsMode",
+        "UsernsMode",
+    ] {
         let mode = field(hc, f)?.and_then(Value::as_str).unwrap_or("");
         let m = mode.to_ascii_lowercase();
         if m == "host" || m.starts_with("container:") {
             return never(&format!("{f} {mode}"));
         }
     }
+    // Every other option can loosen confinement: a seccomp profile, an apparmor profile, label=disable.
+    // The daemon still takes the old `key:value` form.
     for opt in strings(field(hc, "SecurityOpt")?, "SecurityOpt")? {
-        let o = opt.to_ascii_lowercase();
-        // the daemon still takes the old `key:value` form
-        if ["seccomp", "apparmor"]
-            .iter()
-            .any(|k| [format!("{k}=unconfined"), format!("{k}:unconfined")].contains(&o))
+        if ![
+            "no-new-privileges",
+            "no-new-privileges:true",
+            "no-new-privileges=true",
+        ]
+        .contains(&opt)
         {
             return never(&format!("SecurityOpt {opt}"));
         }
     }
-    let bind = |src: &str, f: &str| {
+    let bind = |src: &str, ro: bool, f: &str| {
         // the daemon cleans the path before it mounts it
         let clean = clean(src);
-        if !src.starts_with('/') || !bind_paths.iter().any(|r| r.is_match(&clean)) {
-            return Err(format!("HostConfig.{f} source {src} is not in bind_paths"));
+        let matching = bind_paths.iter().filter(|b| b.path.is_match(&clean));
+        match matching.map(|b| b.rw).max() {
+            Some(rw) if src.starts_with('/') && (ro || rw) => Ok(()),
+            Some(_) if src.starts_with('/') => Err(format!(
+                "HostConfig.{f} source {src} is only allowed read-only"
+            )),
+            _ => Err(format!("HostConfig.{f} source {src} is not in bind_paths")),
         }
-        Ok(())
     };
     for b in strings(field(hc, "Binds")?, "Binds")? {
         // `src:dst[:opts]`. A source with a `/` is a host path, volume names can't have one.
-        let src = b.split(':').next().unwrap_or("");
+        let mut parts = b.split(':');
+        let src = parts.next().unwrap_or("");
+        let ro = parts
+            .nth(1)
+            .is_some_and(|o| o.split(',').any(|o| o == "ro"));
         if src.contains('/') {
-            bind(src, "Binds")?;
+            bind(src, ro, "Binds")?;
+        } else if !src.is_empty() {
+            volumes.push(src.to_string());
         }
     }
     for m in field(hc, "Mounts")?
@@ -80,9 +107,13 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
     {
         let source = field(m, "Source")?.and_then(Value::as_str).unwrap_or("");
         match field(m, "Type")?.and_then(Value::as_str).unwrap_or("") {
-            "bind" => bind(source, "Mounts")?,
+            "bind" => {
+                let ro = field(m, "ReadOnly")? == Some(&Value::Bool(true));
+                bind(source, ro, "Mounts")?
+            }
             "tmpfs" => {}
-            // local driver opts `type=none,o=bind,device=/` make a host bind
+            // Local driver opts `type=none,o=bind,device=/` make a host bind.
+            // shortcut: denies any driver options, allowlist them if a client needs some.
             "volume" => {
                 let opts = match field(m, "VolumeOptions")? {
                     Some(vo) if !vo.is_null() => match field(vo, "DriverConfig")? {
@@ -91,14 +122,23 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
                     },
                     _ => None,
                 };
-                if opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new())) {
+                if has_opts(opts) {
                     return never("Mounts volume DriverConfig.Options");
+                }
+                // no source is an anonymous volume
+                if !source.is_empty() {
+                    volumes.push(source.to_string());
                 }
             }
             t => return never(&format!("Mounts type {t:?}")),
         }
     }
-    Ok(())
+    Ok(volumes)
+}
+
+/// True when a driver options field is set to something other than null or `{}`.
+pub fn has_opts(opts: Option<&Value>) -> bool {
+    opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new()))
 }
 
 /// Lexically cleans an absolute path like Go's `path.Clean`.

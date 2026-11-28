@@ -9,6 +9,16 @@ pub struct Target {
     pub labels: HashMap<String, String>,
 }
 
+impl Target {
+    /// A target with only a name, such as a name a request creates.
+    pub fn named(name: impl Into<String>) -> Target {
+        Target {
+            name: name.into(),
+            labels: HashMap::new(),
+        }
+    }
+}
+
 /// What the classifier saw in a request that rules can check.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -24,6 +34,20 @@ pub struct Decision {
     /// 1-based index of the deciding rule, `None` for the default deny.
     pub rule: Option<usize>,
     pub reason: String,
+    /// The names the rules were checked against, as looked up on the daemon. Set by the proxy.
+    pub names: Vec<String>,
+}
+
+impl Decision {
+    /// A deny that no rule made.
+    pub fn deny(reason: impl Into<String>) -> Decision {
+        Decision {
+            allow: false,
+            rule: None,
+            reason: reason.into(),
+            names: Vec::new(),
+        }
+    }
 }
 
 /// `targets` are what to check. Empty means the request has no target (e.g. list).
@@ -52,9 +76,8 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
     for &name in &names {
         if let Some((i, r)) = first(Effect::Deny, name) {
             return Decision {
-                allow: false,
                 rule: Some(i + 1),
-                reason: format!("denied by {}", r.text),
+                ..Decision::deny(format!("denied by {}", r.text))
             };
         }
     }
@@ -63,18 +86,14 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
         match first(Effect::Allow, name) {
             Some((i, _)) => allowed_by = allowed_by.or(Some(i + 1)),
             None => {
-                return Decision {
-                    allow: false,
-                    rule: None,
-                    reason: format!(
-                        "denied: no rule allows {} {}{}",
-                        req.resource.as_str(),
-                        req.action,
-                        name.filter(|t| !t.name.is_empty())
-                            .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
-                            .unwrap_or_default()
-                    ),
-                };
+                return Decision::deny(format!(
+                    "denied: no rule allows {} {}{}",
+                    req.resource.as_str(),
+                    req.action,
+                    name.filter(|t| !t.name.is_empty())
+                        .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                        .unwrap_or_default()
+                ));
             }
         }
     }
@@ -82,13 +101,16 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
         allow: true,
         rule: allowed_by,
         reason: "allowed".into(),
+        names: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::{Classified, classify};
     use crate::config::parse;
+    use hyper::Method;
 
     const POLICY: &str = r#"
 rules:
@@ -108,13 +130,7 @@ rules:
             action,
             target: target.map(String::from),
         };
-        let targets: Vec<Target> = target
-            .into_iter()
-            .map(|n| Target {
-                name: n.into(),
-                labels: Default::default(),
-            })
-            .collect();
+        let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
         decide(&req, &targets, &config)
     }
 
@@ -242,7 +258,6 @@ rules:
                     "rename",
                     "update",
                     "archive-write",
-                    "commit",
                     "pull",
                     "push",
                     "tag",
@@ -269,7 +284,7 @@ rules:
     }
 
     #[test]
-    fn example_policy_allows_crud_except_on_deployment_containers() {
+    fn example_policy_allows_crud_except_on_deployment_resources() {
         let config = parse(include_str!("../example/config.yaml")).unwrap();
         let allowed = |resource, action, target: Option<&str>| {
             let req = Request {
@@ -277,13 +292,7 @@ rules:
                 action,
                 target: target.map(String::from),
             };
-            let targets: Vec<Target> = target
-                .into_iter()
-                .map(|n| Target {
-                    name: n.into(),
-                    labels: Default::default(),
-                })
-                .collect();
+            let targets: Vec<Target> = target.into_iter().map(Target::named).collect();
             decide(&req, &targets, &config).allow
         };
         use Resource::*;
@@ -301,14 +310,25 @@ rules:
             (Container, "stop", Some("deployment-api"), false),
             (Container, "rename", Some("deployment-api"), false),
             (Container, "archive-read", Some("deployment-api"), false),
-            // prune has no target, so it could remove stopped deployment containers
-            (Container, "prune", None, false),
-            (Image, "pull", Some("busybox"), true),
-            (Image, "delete", Some("busybox"), true),
+            (Image, "pull", Some("busybox:latest"), true),
+            (Image, "delete", Some("busybox:latest"), true),
+            (Image, "inspect", Some("deployment-api:latest"), true),
+            // pull, build and commit could overwrite a deployment tag too
+            (Image, "pull", Some("deployment-api:latest"), false),
+            (Image, "build", Some("deployment-api:latest"), false),
+            (Image, "create", Some("deployment-api:latest"), false),
+            (Image, "tag", Some("deployment-api:latest"), false),
+            (Image, "push", Some("deployment-api:latest"), false),
+            (Image, "delete", Some("deployment-api:latest"), false),
             (Volume, "create", Some("data"), true),
             (Volume, "delete", Some("data"), true),
             (Network, "create", Some("net"), true),
             (Network, "connect", Some("net"), true),
+            // prune has no target, so it could remove deployment resources
+            (Container, "prune", None, false),
+            (Image, "prune", None, false),
+            (Volume, "prune", None, false),
+            (Network, "prune", None, false),
             (System, "info", None, true),
         ] {
             assert_eq!(
@@ -317,6 +337,53 @@ rules:
                 "{resource:?} {action} {target:?}"
             );
         }
+    }
+
+    #[test]
+    fn multi_target_requests_need_every_target_allowed() {
+        let config = parse(
+            r#"
+rules:
+  - {resource: image, actions: [inspect, create], effect: allow}
+  - {resource: image, actions: [inspect, create], name: "deployment-.*", effect: deny}
+  - {resource: container, actions: [rename, create, archive-read], effect: allow}
+  - {resource: container, actions: [rename, create, archive-read], name: "deployment-.*", effect: deny}
+"#,
+        )
+        .unwrap();
+
+        // an image with several tags: any denied tag denies
+        let inspect = Request {
+            resource: Resource::Image,
+            action: "inspect",
+            target: Some("sha256:abc".into()),
+        };
+        let tags = |names: &[&str]| names.iter().copied().map(Target::named).collect::<Vec<_>>();
+        let d = decide(
+            &inspect,
+            &tags(&["app:latest", "deployment-app:v2"]),
+            &config,
+        );
+        assert_eq!((d.allow, d.rule), (false, Some(2)), "{}", d.reason);
+        let d = decide(&inspect, &tags(&["app:latest", "other:1"]), &config);
+        assert!(d.allow, "{}", d.reason);
+
+        // rename and commit: every check the classifier makes must allow
+        let allowed = |path: &str, query: &str| {
+            let Classified::All(checks) = classify(&Method::POST, path, Some(query)) else {
+                panic!("{path}?{query} is not a multi-check request");
+            };
+            checks.into_iter().all(|(r, t)| {
+                let t = t.unwrap_or_else(|| Target::named(r.target.clone().unwrap()));
+                decide(&r, &[t], &config).allow
+            })
+        };
+        assert!(allowed("/containers/app/rename", "name=new"));
+        assert!(!allowed("/containers/deployment-x/rename", "name=new"));
+        assert!(!allowed("/containers/app/rename", "name=deployment-y"));
+        assert!(allowed("/commit", "container=app&repo=img&tag=1"));
+        assert!(!allowed("/commit", "container=deployment-x&repo=img"));
+        assert!(!allowed("/commit", "container=app&repo=deployment-img"));
     }
 
     #[test]

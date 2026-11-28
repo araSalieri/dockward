@@ -4,7 +4,7 @@ A Docker socket proxy with name rules. It looks like a Docker daemon on TCP `:23
 
 ## Setup
 
-`example/` holds a compose file with Hermes Agent and the proxy, and a policy that allows CRUD on everything except `deployment-*` containers.
+`example/` holds a compose file with Hermes Agent and the proxy, and a policy that allows CRUD on everything except `deployment-*` containers and images, and no prune.
 
 ```sh
 cd example
@@ -41,7 +41,7 @@ rules:
 - A request that no rule allows is denied. A matching deny beats any allow.
 - `name` is matched against the whole name, so `deployment-.*` doesn't match `my-deployment-x`. The leading `/` Docker adds to container names is ignored. A rule without `name` matches any name.
 - Label keys match exactly, values are whole-match regexes like `name`.
-- IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written, so you get Docker's normal 404.
+- IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written (with `:latest` added for an image without a tag), so you get Docker's normal 404.
 - A rule with `name` or `labels` never matches requests without a target, such as list.
 - `docker cp` out of a container and `docker export` need `archive-read`. `docker cp` into a container needs `archive-write` and also `archive-read`, because the CLI first checks the destination path.
 - `docker exec --privileged` is always denied. Exec start, resize and inspect by exec ID need no rule, because the exec was checked when it was created.
@@ -51,22 +51,24 @@ rules:
 
 Container create (`docker create` and `docker run`) is rejected whatever the rules say when it asks for a way out to the host. The 403 names the field. Rejected:
 
-- `Privileged`, `CapAdd`, `Devices` and `VolumesFrom`, when set
-- `PidMode`, `IpcMode`, `NetworkMode` and `UTSMode` set to `host` or `container:<x>`, in any case. Joining another container's namespaces gets around exec rules.
-- `SecurityOpt` with `seccomp` or `apparmor` set to `unconfined`, in the `=` or the old `:` form
+- `Privileged`, `CapAdd`, `Devices`, `DeviceCgroupRules`, `DeviceRequests` (`--gpus`) and `VolumesFrom`, when set
+- `PidMode`, `IpcMode`, `NetworkMode`, `UTSMode`, `CgroupnsMode` and `UsernsMode` set to `host` or `container:<x>`, in any case. Joining another container's namespaces gets around exec rules.
+- `SecurityOpt` with anything but `no-new-privileges` (also as `no-new-privileges:true` or `=true`). Other options set seccomp or apparmor profiles, `label=disable` and the like.
 - `MaskedPaths` or `ReadonlyPaths` set at all (`--security-opt systempaths=unconfined` sends them empty)
 - `Mounts` of a type other than `bind`, `volume` or `tmpfs`, and volume mounts with driver options (local options `type=none,o=bind,device=/` are a host bind)
-- host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`
+- host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`, or that are read-write on a path that is only allowed read-only
 
-Named volumes and tmpfs mounts are always allowed. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
+Tmpfs mounts and anonymous volumes are always allowed. A named volume, from `-v name:/path` or `--mount type=volume,src=name`, needs volume `create` allowed on that name, since mounting a missing volume creates it. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
 
 ```yaml
 bind_paths:                    # optional, empty by default: no host binds
-  - /srv/hermes(/.*)?          # regex, must match the whole source path
+  - /srv/hermes(/.*)?          # regex, must match the whole source path. Read-only binds only.
+  - path: /srv/scratch(/.*)?   # same, and read-write binds are allowed too
+    rw: true
 rules: [...]
 ```
 
-Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds an allowed path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. Any allowed path can be bound read-write, so treat it as access to the whole host unless containers can't write to it (for example, it sits on a read-only filesystem).
+A bind is read-only with `:ro` in `-v` or `readonly` in `--mount`. Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds a path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. So `rw: true` on a path is the same as access to the whole host, unless containers can't write to it in practice (for example, it sits on a read-only filesystem).
 
 ## Actions
 
@@ -89,9 +91,8 @@ A rule's `actions` list takes verbs and aliases. A config with an unknown action
 | `stats` | `docker stats` |
 | `top` | `docker top` |
 | `wait` | `docker wait`, and every `docker run` (it waits for the exit code) |
-| `archive-read` | `docker cp` out of a container |
+| `archive-read` | `docker cp` out of a container, `docker export`, and the source container of `docker commit` |
 | `archive-write` | `docker cp` into a container |
-| `commit` | `docker commit` on the source container |
 | `pull`, `push`, `tag`, `build` | the matching image commands |
 | `prune` | `docker container prune`, `docker image prune` and so on |
 | `connect`, `disconnect` | `docker network connect` and `disconnect` |
@@ -101,9 +102,11 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 
 - A request on an existing image (inspect, push, the source of `docker tag`) is checked against every tag of that image, and any deny wins. `docker rmi` by ID or digest checks every tag too, but `docker rmi app:latest` only removes that tag, so only that tag is checked.
 - New names are checked as written: the pulled name, each `-t` of `docker build`, the new name in `docker tag` (with `tag`), and the new image in `docker commit` (with `create`).
-- `docker commit c img` needs `commit` and `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
-- `docker build --network host` is always denied. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
+- `docker commit c img` needs `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
+- `docker build --network` is always denied unless it is `default`, `bridge` or `none`. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
 - `docker pull -a` and `docker push -a` are denied: pull or push one tag at a time.
+
+`docker network create` only allows the `bridge` driver (the default). Others such as `macvlan` and `ipvlan` put containers on the host's network.
 
 `docker rename old new` needs `rename` allowed on `old` and `create` allowed on `new`, so a protected container can't be renamed and then deleted, and nothing can be renamed to a protected name.
 
@@ -112,7 +115,7 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 | Alias | Expands to |
 | --- | --- |
 | `read` | `list`, `inspect`, `logs`, `stats`, `top`, `archive-read`, `info`, `events`, `df`, `wait` |
-| `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
+| `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
 | `delete` | `delete` |
 
 `exec`, `attach` and `prune` are in no alias, so they must be named in a rule. `exec` and `attach` give a shell or the main process's input. `prune` removes resources without naming them, so name and label rules can't protect anything from it. Note that `docker run` without `-d` attaches to the container, so it needs `attach` as well as `create`, `start` and `wait`.
@@ -127,4 +130,4 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 
 ## Logs
 
-One JSON line per request on stdout, with method, path, resource, action, target, matched rule and result. Denials are at `"level": "warn"`. Read them with `docker compose logs dockward`.
+One JSON line per request on stdout, with method, path, resource, action, target (as written), names (what the target resolved to), matched rule and result. Denials are at `"level": "warn"`. Read them with `docker compose logs dockward`.
