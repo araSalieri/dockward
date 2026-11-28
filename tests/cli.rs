@@ -811,7 +811,7 @@ rules:
     for (body, reason) in [
         (
             format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#),
-            "repeated key",
+            "duplicate key",
         ),
         (format!(r#"{{"name": "{deployment}"}}"#), "must be spelled"),
     ] {
@@ -1032,7 +1032,7 @@ rules:
     let body = format!(r#"{{"Name": "{name}", "Labels": {{"env": "prod"}}, "Labels": {{}}}}"#);
     let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-    assert!(resp.contains("repeated"), "{resp}");
+    assert!(resp.contains("duplicate key"), "{resp}");
     assert!(!Removed::exists("volume", &name));
 }
 
@@ -1313,15 +1313,15 @@ rules:
         // and lets a repeated key win or merge, at any level
         (
             r#"{"Image":"busybox","Labels":{},"Labels":{"env":"prod"}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         (
             r#"{"Image":"busybox","LABELS":{},"labels":{"env":"prod"}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         (
             r#"{"Image":"busybox","HostConfig":{"Privileged":false,"privileged":true}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         ("not json", "bad request body"),
     ];
@@ -1338,6 +1338,339 @@ rules:
         r#"{"Image":"busybox","Labels":{"env":"preprod"}}"#,
     );
     assert!(resp.starts_with("HTTP/1.1 201"), "{resp}");
+}
+
+/// Image tags created straight on the daemon, removed on drop. The image is committed from a
+/// busybox container, so its ID is never shared with an image the test didn't make.
+struct Images(Vec<String>);
+
+impl Images {
+    /// Makes one image and gives it every tag in `tags`.
+    fn build(tags: &[String]) -> Images {
+        let guard = Images(tags.to_vec());
+        let src = Containers::create(&[prefix()]);
+        let docker = |args: &[&str]| {
+            let out = Command::new("docker").args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        };
+        docker(&["commit", &src.0[0], &tags[0]]);
+        for t in &tags[1..] {
+            docker(&["tag", &tags[0], t]);
+        }
+        guard
+    }
+
+    fn exists(name: &str) -> bool {
+        Command::new("docker")
+            .args(["image", "inspect", name])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn id(name: &str) -> String {
+        let out = Command::new("docker")
+            .args(["image", "inspect", "--format", "{{.Id}}", name])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+impl Drop for Images {
+    fn drop(&mut self) {
+        // By tag only: the image goes away with its last tag.
+        for name in &self.0 {
+            let _ = Command::new("docker").args(["rmi", name]).output();
+        }
+    }
+}
+
+#[test]
+fn rmi_by_id_checks_every_tag_and_rmi_by_tag_only_that_tag() {
+    let p = prefix();
+    let [app, deployment] = [format!("{p}-app:latest"), format!("{p}-deployment-app:v2")];
+    let _guard = Images::build(&[app.clone(), deployment.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [delete], name: "{p}-app:.*", effect: allow}}
+  - {{resource: image, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let id = Images::id(&app);
+    for target in [&id[..], &id[7..19]] {
+        let out = proxy.docker(&["rmi", "-f", target]);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{target}: {}",
+            stderr(&out)
+        );
+        assert!(Images::exists(&app) && Images::exists(&deployment));
+    }
+
+    let out = proxy.docker(&["rmi", &app]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!Images::exists(&app));
+    assert!(Images::exists(&deployment));
+}
+
+#[test]
+fn pull_follows_name_rules() {
+    let p = prefix();
+    // Pull busybox by the digest it already has, so the test changes nothing on the daemon.
+    let out = Command::new("docker")
+        .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{index .RepoDigests 0}}",
+            "busybox",
+        ])
+        .output()
+        .unwrap();
+    let digest = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [pull], name: "busybox@sha256:.*", effect: allow}}
+  - {{resource: image, actions: [pull], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let out = proxy.docker(&["pull", "-q", &digest]);
+    assert!(out.status.success(), "{digest}: {}", stderr(&out));
+
+    let out = proxy.docker(&["pull", &format!("{p}-deployment-x:1")]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    let out = proxy.docker(&["pull", "busybox:latest"]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows image pull on busybox:latest"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn build_is_checked_against_its_tags_and_never_uses_the_host_network() {
+    use std::io::Write;
+    let p = prefix();
+    let [app, deployment] = [format!("{p}-app:1"), format!("{p}-deployment-app:1")];
+    let _guard = Images(vec![app.clone(), deployment.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [build], name: "{p}-.*", effect: allow}}
+  - {{resource: image, actions: [build], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let build = |args: &[&str]| {
+        let mut child = Command::new("docker")
+            .arg("build")
+            .args(args)
+            .arg("-")
+            .env("DOCKER_HOST", format!("tcp://{}", proxy.addr))
+            // BuildKit needs the session endpoint, which the proxy never opens.
+            .env("DOCKER_BUILDKIT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let dockerfile = format!("FROM busybox\nLABEL dsp={p}\n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(dockerfile.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out = build(&["-t", &app]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Images::exists(&app));
+
+    // every tag is checked
+    let out = build(&["-t", &app, "-t", &deployment]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!Images::exists(&deployment));
+
+    let out = build(&["-t", &app, "--network", "host"]);
+    assert!(
+        stderr(&out).contains("denied: build with networkmode=host"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn tag_and_push_follow_name_rules() {
+    let p = prefix();
+    // Nothing listens on 127.0.0.1:9, so an allowed push fails without leaving the host.
+    let [app, local, deployment] = [
+        format!("{p}-app:latest"),
+        format!("127.0.0.1:9/{p}-app:1"),
+        format!("{p}-deployment-app:v2"),
+    ];
+    let [other, new_deployment] = [format!("{p}-other:1"), format!("{p}-deployment-app:v3")];
+    let _app = Images::build(&[app.clone(), local.clone()]);
+    let _deployment = Images::build(std::slice::from_ref(&deployment));
+    let _new = Images(vec![other.clone(), new_deployment.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [tag, push], name: "(127\\.0\\.0\\.1:9/)?{p}-.*", effect: allow}}
+  - {{resource: image, actions: [tag, push], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    let out = proxy.docker(&["tag", &app, &other]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Images::exists(&other));
+
+    // the new name is checked
+    let out = proxy.docker(&["tag", &app, &new_deployment]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!Images::exists(&new_deployment));
+
+    // and so is every tag of the source
+    let out = proxy.docker(&["tag", &deployment, &format!("{p}-copy:1")]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = proxy.docker(&["push", &deployment]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = proxy.docker(&["push", &local]);
+    assert!(
+        stderr(&out).contains("connection refused"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn commit_needs_the_source_container_and_the_new_image_name() {
+    let p = prefix();
+    let [deployment, allowed] = [format!("{p}-deployment-x"), format!("{p}-allowed-x")];
+    let _containers = Containers::create(&[deployment.clone(), allowed.clone()]);
+    let [img, protected] = [
+        format!("{p}-img:latest"),
+        format!("{p}-deployment-img:latest"),
+    ];
+    let _images = Images(vec![img.clone(), protected.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [commit, archive-read], effect: allow}}
+  - {{resource: container, actions: [read], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: image, actions: [create], name: "{p}-.*", effect: allow}}
+  - {{resource: image, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    let out = proxy.docker(&["commit", &deployment, &img]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!Images::exists(&img));
+
+    let out = proxy.docker(&["commit", &allowed, &protected]);
+    assert!(
+        stderr(&out).contains("denied by rule 4"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = proxy.docker(&["commit", &allowed, &img]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Images::exists(&img));
+}
+
+#[test]
+fn image_list_inspect_and_prune_follow_rules() {
+    let p = prefix();
+    let [app, deployment] = [format!("{p}-app:latest"), format!("{p}-deployment-app:v2")];
+    let _app = Images::build(std::slice::from_ref(&app));
+    let _deployment = Images::build(std::slice::from_ref(&deployment));
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: image, actions: [list, inspect], effect: allow}}
+  - {{resource: image, actions: [inspect], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    let out = proxy.docker(&[
+        "image",
+        "ls",
+        "--format",
+        "{{.Repository}}",
+        &format!("{p}-app"),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("{p}-app")
+    );
+
+    let out = proxy.docker(&["image", "inspect", "--format", "{{.RepoTags}}", &app]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = proxy.docker(&["image", "inspect", &deployment]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Only the denied case: an allowed prune would remove other users' dangling images.
+    let out = proxy.docker(&["image", "prune", "-f"]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows image prune"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_query_the_daemon_would_read_differently_is_denied() {
+    use std::io::{Read, Write};
+    let proxy = Proxy::start(
+        "rules: [{resource: image, actions: [pull], name: 'busybox:.*', effect: allow}]",
+    );
+    // Go drops the pair with `;`, so the daemon would pull the second fromImage.
+    let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+    write!(
+        conn,
+        "POST /images/create?fromImage=busybox:1;x&fromImage=other:1 HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 }
 
 /// A proxy that allows every container create, in front of a fake daemon that answers `_ping`

@@ -22,6 +22,8 @@ pub enum Classified {
     /// Every check must allow. A `Some` target is checked as given, `None` means look it up.
     /// Rename needs `rename` on the current name and `create` on the new one.
     All(Vec<(Request, Option<Target>)>),
+    /// Always denied, with this reason.
+    Denied(String),
 }
 
 pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified {
@@ -42,6 +44,22 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
     let checked = |resource, action, target| Classified::Checked(request(resource, action, target));
     let with_body =
         |resource, action, target| Classified::WithBody(request(resource, action, target));
+    let Some(q) = params(query.unwrap_or("")) else {
+        return Classified::Unknown;
+    };
+    let get = |k: &str| {
+        q.iter()
+            .find(|(key, _)| key == k)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    // A name the request creates (pull, build, a new tag) is checked as written.
+    let as_written = |resource, action, name: Option<String>| {
+        let target = name.clone().map(|name| Target {
+            name,
+            labels: HashMap::new(),
+        });
+        (request(resource, action, name.as_deref()), target)
+    };
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
@@ -98,6 +116,82 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         ("PUT", ["containers", id, "archive"]) => {
             checked(Resource::Container, "archive-write", Some(id))
         }
+        ("GET", ["images", "json"]) => checked(Resource::Image, "list", None),
+        ("POST", ["images", "prune"]) => checked(Resource::Image, "prune", None),
+        ("GET", ["images", name @ .., "json"]) if !name.is_empty() => {
+            checked(Resource::Image, "inspect", Some(&name.join("/")))
+        }
+        ("DELETE", ["images", name @ ..]) if !name.is_empty() => {
+            checked(Resource::Image, "delete", Some(&name.join("/")))
+        }
+        // A repository and tag in the query name one image. `None` (both carry a tag) is denied.
+        ("POST", ["images", "create"]) => match tagged(get("fromImage"), get("tag")) {
+            // `fromSrc` imports are not covered.
+            _ if get("fromImage").is_empty() => Classified::Unknown,
+            Some(name) if has_tag(&name) => Classified::All(vec![as_written(
+                Resource::Image,
+                "pull",
+                Some(image_ref(&name)),
+            )]),
+            Some(_) => Classified::Denied(
+                "denied: pulling every tag of a repository is not supported".into(),
+            ),
+            None => Classified::Unknown,
+        },
+        ("POST", ["images", name @ .., "tag"]) if !name.is_empty() => {
+            match tagged(get("repo"), get("tag")) {
+                Some(new) if !new.is_empty() => Classified::All(vec![
+                    (request(Resource::Image, "tag", Some(&name.join("/"))), None),
+                    as_written(Resource::Image, "tag", Some(image_ref(&new))),
+                ]),
+                _ => Classified::Unknown,
+            }
+        }
+        ("POST", ["images", name @ .., "push"]) if !name.is_empty() => {
+            match tagged(&name.join("/"), get("tag")) {
+                Some(name) if has_tag(&name) => {
+                    checked(Resource::Image, "push", Some(&image_ref(&name)))
+                }
+                Some(_) => Classified::Denied(
+                    "denied: pushing every tag of a repository is not supported".into(),
+                ),
+                None => Classified::Unknown,
+            }
+        }
+        // Commit copies the container's filesystem like export, so it needs `archive-read` too.
+        ("POST", ["commit"]) if !get("container").is_empty() => {
+            let container = Some(get("container"));
+            match tagged(get("repo"), get("tag")) {
+                Some(new) => Classified::All(vec![
+                    (request(Resource::Container, "commit", container), None),
+                    (
+                        request(Resource::Container, "archive-read", container),
+                        None,
+                    ),
+                    as_written(
+                        Resource::Image,
+                        "create",
+                        (!new.is_empty()).then(|| image_ref(&new)),
+                    ),
+                ]),
+                None => Classified::Unknown,
+            }
+        }
+        ("POST", ["build"]) if get("networkmode") == "host" => {
+            Classified::Denied("denied: build with networkmode=host is never allowed".into())
+        }
+        ("POST", ["build"]) => {
+            let tags: Vec<_> = q
+                .iter()
+                .filter(|(k, _)| k == "t")
+                .map(|(_, t)| as_written(Resource::Image, "build", Some(image_ref(t))))
+                .collect();
+            if tags.is_empty() {
+                Classified::All(vec![as_written(Resource::Image, "build", None)])
+            } else {
+                Classified::All(tags)
+            }
+        }
         ("GET", ["volumes"]) => checked(Resource::Volume, "list", None),
         ("POST", ["volumes", "create"]) => with_body(Resource::Volume, "create", None),
         ("POST", ["volumes", "prune"]) => checked(Resource::Volume, "prune", None),
@@ -149,6 +243,37 @@ fn name_param(query: Option<&str>) -> Result<Option<&str>, ()> {
     Ok(found)
 }
 
+/// Decoded query pairs, in order. `None` if malformed: the daemon skips bad pairs,
+/// so a value other than the one checked could take effect.
+fn params(query: &str) -> Option<Vec<(String, String)>> {
+    let decode = |s: &str| {
+        let mut out = Vec::new();
+        let mut bytes = s.bytes();
+        while let Some(b) = bytes.next() {
+            out.push(match b {
+                b'+' => b' ',
+                b'%' => {
+                    let hex = [bytes.next()?, bytes.next()?];
+                    u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+                }
+                b => b,
+            });
+        }
+        String::from_utf8(out).ok()
+    };
+    if query.contains(';') {
+        return None;
+    }
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((decode(k)?, decode(v)?))
+        })
+        .collect()
+}
+
 /// Drops an API version prefix like `/v1.45`.
 fn strip_version(path: &str) -> &str {
     let is_version = |v: &str| {
@@ -165,6 +290,39 @@ fn strip_version(path: &str) -> &str {
         Some((v, _)) if is_version(v) => &path[v.len() + 2..],
         _ => path,
     }
+}
+
+/// Docker's short form of an image reference: `docker.io/library/app:1` becomes `app:1`,
+/// the way the daemon writes RepoTags. Without a tag or digest, `:latest` is added.
+pub fn image_ref(r: &str) -> String {
+    let r = ["docker.io/", "index.docker.io/"]
+        .iter()
+        .find_map(|d| r.strip_prefix(d))
+        .unwrap_or(r);
+    let r = match r.strip_prefix("library/") {
+        Some(rest) if !rest.contains('/') => rest,
+        _ => r,
+    };
+    if has_tag(r) {
+        r.to_string()
+    } else {
+        format!("{r}:latest")
+    }
+}
+
+/// `repo` with `tag` (or digest) added. `None` if both carry one.
+fn tagged(repo: &str, tag: &str) -> Option<String> {
+    match tag {
+        "" => Some(repo.to_string()),
+        _ if has_tag(repo) => None,
+        t if t.contains(':') => Some(format!("{repo}@{t}")),
+        t => Some(format!("{repo}:{t}")),
+    }
+}
+
+/// True when the reference names a tag or digest, not a whole repository.
+fn has_tag(r: &str) -> bool {
+    r.contains('@') || r.rsplit('/').next().is_some_and(|last| last.contains(':'))
 }
 
 /// The checks a [`Classified::WithBody`] request needs, given its body.

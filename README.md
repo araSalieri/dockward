@@ -66,7 +66,7 @@ bind_paths:                    # optional, empty by default: no host binds
 rules: [...]
 ```
 
-Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds an allowed path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. Only allow paths no container can write to, or that nothing can bind read-write.
+Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds an allowed path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. Any allowed path can be bound read-write, so treat it as access to the whole host unless containers can't write to it (for example, it sits on a read-only filesystem).
 
 ## Actions
 
@@ -91,11 +91,19 @@ A rule's `actions` list takes verbs and aliases. A config with an unknown action
 | `wait` | `docker wait`, and every `docker run` (it waits for the exit code) |
 | `archive-read` | `docker cp` out of a container |
 | `archive-write` | `docker cp` into a container |
-| `commit` | `docker commit` |
-| `pull`, `push`, `tag`, `build` | the matching image commands (`build` is checked against its `-t` tag) |
+| `commit` | `docker commit` on the source container |
+| `pull`, `push`, `tag`, `build` | the matching image commands |
 | `prune` | `docker container prune`, `docker image prune` and so on |
 | `connect`, `disconnect` | `docker network connect` and `disconnect` |
 | `info`, `events`, `df` | `docker info`, `docker events`, `docker system df` (resource `system`) |
+
+Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), with `:latest` added when a tag is left out.
+
+- A request on an existing image (inspect, push, the source of `docker tag`) is checked against every tag of that image, and any deny wins. `docker rmi` by ID or digest checks every tag too, but `docker rmi app:latest` only removes that tag, so only that tag is checked.
+- New names are checked as written: the pulled name, each `-t` of `docker build`, the new name in `docker tag` (with `tag`), and the new image in `docker commit` (with `create`).
+- `docker commit c img` needs `commit` and `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
+- `docker build --network host` is always denied. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
+- `docker pull -a` and `docker push -a` are denied: pull or push one tag at a time.
 
 `docker rename old new` needs `rename` allowed on `old` and `create` allowed on `new`, so a protected container can't be renamed and then deleted, and nothing can be renamed to a protected name.
 

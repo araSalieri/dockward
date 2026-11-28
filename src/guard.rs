@@ -199,7 +199,7 @@ impl<'de> Visitor<'de> for NoDupVisitor {
         let (mut seen, mut fields) = (HashSet::new(), Map::new());
         while let Some((k, NoDup(v))) = map.next_entry::<String, NoDup>()? {
             if !seen.insert(fold(&k)) {
-                return Err(de::Error::custom(format!("repeated key {k:?}")));
+                return Err(de::Error::custom(format!("duplicate key {k:?}")));
             }
             fields.insert(k, v);
         }

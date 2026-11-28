@@ -14,9 +14,9 @@ use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
 use crate::classify::{Classified, body_checks, classify};
-use crate::config::Config;
+use crate::config::{Config, Resource};
 use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
-use crate::resolve::resolve;
+use crate::resolve::{deleted_tags, resolve};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
@@ -133,9 +133,20 @@ async fn handle(
             }
         }
         Classified::All(checks) => check_each(checks, &config, &socket).await,
+        Classified::Denied(reason) => (
+            None,
+            Decision {
+                allow: false,
+                rule: None,
+                reason,
+            },
+        ),
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
     if !decision.allow {
+        // Read the upload first: answering mid-upload breaks the client's pipe and hides the reason.
+        let mut body = req.into_body();
+        while let Some(Ok(_)) = body.frame().await {}
         return Ok(message(StatusCode::FORBIDDEN, &decision.reason));
     }
     let client_upgrade = hyper::upgrade::on(&mut req);
@@ -170,7 +181,13 @@ async fn check(
     let targets = match (given, &r.target) {
         (Some(t), _) => Ok(vec![t]),
         (None, None) => Ok(Vec::new()),
-        (None, Some(id)) => resolve(socket, r.resource, id).await,
+        (None, Some(id)) => resolve(socket, r.resource, id).await.map(|t| {
+            if (r.resource, r.action) == (Resource::Image, "delete") {
+                deleted_tags(id, t)
+            } else {
+                t
+            }
+        }),
     };
     match targets {
         Ok(t) => decide(r, &t, config),
