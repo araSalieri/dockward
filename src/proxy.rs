@@ -2,13 +2,14 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, UnixStream};
 
@@ -37,10 +38,11 @@ pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathB
 }
 
 async fn handle(
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
     config: Arc<Config>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
+    let mut req = req.map(Either::Left);
     let path = req.uri().path().to_string();
     let (checked, decision) = match classify(req.method(), &path) {
         Classified::Open => (
@@ -64,7 +66,7 @@ async fn handle(
                 None => Ok(Vec::new()),
                 Some(id) => resolve(&socket, r.resource, id).await,
             };
-            let d = match targets {
+            let mut d = match targets {
                 Ok(t) => decide(&r, &t, &config),
                 Err(e) => Decision {
                     allow: false,
@@ -72,6 +74,16 @@ async fn handle(
                     reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
                 },
             };
+            if d.allow
+                && r.action == "exec"
+                && let Err(reason) = guard_exec(&mut req).await
+            {
+                d = Decision {
+                    allow: false,
+                    rule: None,
+                    reason: format!("denied: {reason}"),
+                };
+            }
             (Some(r), d)
         }
     };
@@ -101,8 +113,29 @@ async fn handle(
     })
 }
 
+/// Buffers the exec create body and rejects `Privileged`, whatever the rules say.
+async fn guard_exec(req: &mut Request<Body>) -> Result<(), String> {
+    let body = std::mem::replace(req.body_mut(), Either::Right(Full::default()));
+    let bytes = Limited::new(body, 1 << 20)
+        .collect()
+        .await
+        .map_err(|e| format!("cannot read exec body: {e}"))?
+        .to_bytes();
+    *req.body_mut() = Either::Right(Full::new(bytes.clone()));
+    let fields: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("cannot parse exec body: {e}"))?;
+    // The daemon matches keys case-insensitively and the last duplicate wins, so any non-false match is rejected.
+    let privileged = fields.iter().any(|(k, v)| {
+        k.to_lowercase() == "privileged" && !matches!(v, Value::Bool(false) | Value::Null)
+    });
+    if privileged {
+        return Err("privileged exec is never allowed".into());
+    }
+    Ok(())
+}
+
 async fn forward(
-    req: Request<Incoming>,
+    req: Request<Body>,
     socket: &PathBuf,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;

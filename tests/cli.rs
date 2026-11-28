@@ -511,6 +511,9 @@ rules:
 
     let out = proxy.docker(&["cp", &format!("{deployment}:/etc/hostname"), back]);
     let denied_out = stderr(&out);
+    // export reads the same files as cp out
+    let out = proxy.docker(&["export", "-o", back, &deployment]);
+    let denied_export = stderr(&out);
     // cp in stats the destination first, which reads the container, so the write rule needs read allowed
     let out = proxy.docker(&["cp", file, &format!("{readonly}:/tmp/in.txt")]);
     let denied_in = stderr(&out);
@@ -523,11 +526,51 @@ rules:
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(denied_out.contains("denied by rule 2"), "{denied_out}");
+    assert!(
+        denied_export.contains("denied by rule 2"),
+        "{denied_export}"
+    );
     assert!(denied_in.contains("denied by rule 3"), "{denied_in}");
     assert!(denied_in_protected);
     assert!(into.status.success(), "{}", stderr(&into));
     assert!(outof.status.success(), "{}", stderr(&outof));
     assert_eq!(copied, "hello");
+}
+
+#[test]
+fn privileged_exec_is_always_rejected() {
+    use std::io::{Read, Write};
+    let p = prefix();
+    let allowed = format!("{p}-allowed-x");
+    let _guard = run_containers(std::slice::from_ref(&allowed), &["sleep", "600"]);
+    let proxy =
+        Proxy::start("rules: [{resource: container, actions: [inspect, exec], effect: allow}]");
+
+    let out = proxy.docker(&["exec", "--privileged", &allowed, "true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("privileged exec is never allowed"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The daemon matches JSON keys case-insensitively, and the last duplicate wins.
+    for body in [
+        r#"{"Cmd":["true"],"privileged":true}"#,
+        r#"{"Cmd":["true"],"Privileged":false,"PRIVILEGED":true}"#,
+        r#"{"Cmd":["true"],"Privileged":"#,
+    ] {
+        let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+        write!(
+            conn,
+            "POST /containers/{allowed}/exec HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
+    }
 }
 
 fn container_id(name: &str) -> String {

@@ -43,8 +43,9 @@ pub fn classify(method: &Method, path: &str) -> Classified {
             checked(Resource::Container, "attach", Some(id))
         }
         ("GET", ["containers", id, "logs"]) => checked(Resource::Container, "logs", Some(id)),
-        // HEAD stats a path, which docker cp does before copying in either direction
-        ("GET" | "HEAD", ["containers", id, "archive"]) => {
+        // HEAD stats a path, which docker cp does before copying in either direction.
+        // export returns the whole filesystem, so it reads like cp out.
+        ("GET" | "HEAD", ["containers", id, "archive"]) | ("GET", ["containers", id, "export"]) => {
             checked(Resource::Container, "archive-read", Some(id))
         }
         ("PUT", ["containers", id, "archive"]) => {
