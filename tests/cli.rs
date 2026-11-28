@@ -661,3 +661,60 @@ rules:
     allowed(&["network", "rm", &net]);
     assert!(!Removed::exists("network", &net));
 }
+
+#[test]
+fn info_events_and_df_follow_system_rules() {
+    let proxy = Proxy::start("rules: [{resource: system, actions: [df], effect: allow}]");
+    for (args, action) in [
+        (&["info"][..], "info"),
+        (&["events", "--until", "0s"], "events"),
+    ] {
+        let out = proxy.docker(args);
+        assert!(
+            stderr(&out).contains(&format!("denied: no rule allows system {action}")),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    let out = proxy.docker(&["system", "df"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let proxy = Proxy::start("rules: [{resource: system, actions: [info, events], effect: allow}]");
+    let out = proxy.docker(&["info", "--format", "{{.ID}}"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = proxy.docker(&["system", "df"]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows system df"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `docker events` keeps the stream open and prints events as they happen.
+    let name = format!("{}-events", prefix());
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let mut events = Command::new("docker")
+        .args(["events", "--since", &since, "--format", "{{.Action}}"])
+        .args(["--filter", &format!("container={name}")])
+        .env("DOCKER_HOST", format!("tcp://{}", proxy.addr))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = BufReader::new(events.stdout.take().unwrap());
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let _guard = Containers::create(std::slice::from_ref(&name));
+    let line = lines.recv_timeout(Duration::from_secs(10));
+    let still_running = events.try_wait().unwrap().is_none();
+    let _ = events.kill();
+    let _ = events.wait();
+    assert_eq!(line.as_deref(), Ok("create"));
+    assert!(still_running, "docker events exited instead of streaming");
+}

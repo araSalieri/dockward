@@ -53,6 +53,9 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("POST", ["networks", id, "disconnect"]) => {
             with_body(Resource::Network, "disconnect", Some(id))
         }
+        ("GET", ["info"]) => checked(Resource::System, "info", None),
+        ("GET", ["events"]) => checked(Resource::System, "events", None),
+        ("GET", ["system", "df"]) => checked(Resource::System, "df", None),
         _ => Classified::Unknown,
     }
 }
