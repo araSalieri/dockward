@@ -1,6 +1,7 @@
 mod audit;
 mod classify;
 mod config;
+mod guard;
 mod policy;
 mod proxy;
 mod resolve;
