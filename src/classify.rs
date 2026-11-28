@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use crate::config::{ACTIONS, Resource};
+use crate::guard;
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -170,7 +170,7 @@ fn strip_version(path: &str) -> &str {
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
 pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
-    let Strict(v) = serde_json::from_slice(body).map_err(|e| format!("bad request body: {e}"))?;
+    let v = guard::parse(body).map_err(|e| format!("bad request body: {e}"))?;
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
         let opts = field(&v, "DriverOpts")?;
@@ -213,73 +213,11 @@ pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Targe
 /// Only the exact spelling is accepted, so the proxy and the daemon read the same field.
 fn field<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
     let obj = v.as_object().ok_or("request body is not a JSON object")?;
-    // Go folds Unicode too: the Kelvin sign lowercases to `k`, long s uppercases to `S`.
-    let folds =
-        |k: &str| k.to_lowercase() == key.to_lowercase() || k.to_uppercase() == key.to_uppercase();
-    match obj.keys().find(|k| *k != key && folds(k)) {
+    match obj
+        .keys()
+        .find(|k| *k != key && guard::fold(k) == guard::fold(key))
+    {
         Some(k) => Err(format!("body field {k:?} must be spelled {key:?}")),
         None => Ok(obj.get(key)),
-    }
-}
-
-/// Whether Go's JSON decoder treats two keys as the same field.
-/// Go folds Unicode too: the Kelvin sign lowercases to `k`, long s uppercases to `S`.
-fn folds(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase()
-}
-
-/// A JSON value with no object holding two keys that fold to the same name.
-/// Go merges repeated objects (`"Labels": {...}, "Labels": {}` keeps the first labels),
-/// while serde keeps only the last, so the proxy would check something else than the daemon gets.
-struct Strict(Value);
-
-impl<'de> Deserialize<'de> for Strict {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(StrictVisitor)
-    }
-}
-
-struct StrictVisitor;
-
-impl<'de> Visitor<'de> for StrictVisitor {
-    type Value = Strict;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
-    }
-    fn visit_unit<E>(self) -> Result<Strict, E> {
-        Ok(Strict(Value::Null))
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
-        Ok(Strict(v.into()))
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
-        Ok(Strict(v.into()))
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
-        Ok(Strict(v.into()))
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
-        Ok(Strict(v.into()))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
-        Ok(Strict(v.into()))
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
-        let mut items = Vec::new();
-        while let Some(Strict(v)) = seq.next_element()? {
-            items.push(v);
-        }
-        Ok(Strict(Value::Array(items)))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
-        let mut obj = Map::new();
-        while let Some((k, Strict(v))) = map.next_entry::<String, Strict>()? {
-            if obj.keys().any(|seen| folds(seen, &k)) {
-                return Err(A::Error::custom(format!("repeated key {k:?}")));
-            }
-            obj.insert(k, v);
-        }
-        Ok(Strict(Value::Object(obj)))
     }
 }
