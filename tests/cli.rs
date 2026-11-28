@@ -25,7 +25,7 @@ struct Proxy {
     child: Child,
     addr: String,
     logs: Receiver<String>,
-    /// The policy file, and the fake daemon's socket if there is one.
+    /// The fake daemon's socket, if there is one.
     temp: Vec<Temp>,
 }
 
@@ -45,10 +45,8 @@ impl Proxy {
     }
 
     fn start_with(policy: &str, env: &[(&str, &std::ffi::OsStr)]) -> Proxy {
-        let file = std::env::temp_dir().join(format!("{}.yaml", prefix()));
-        std::fs::write(&file, policy).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
-            .env("PROXY_CONFIG", &file)
+            .env("PROXY_POLICY", policy)
             .env("PROXY_LISTEN", "127.0.0.1:0")
             .envs(env.iter().copied())
             .stdout(Stdio::piped())
@@ -65,7 +63,7 @@ impl Proxy {
             child,
             addr: String::new(),
             logs,
-            temp: vec![Temp(file)],
+            temp: vec![],
         };
         let first = proxy.next_log();
         proxy.addr = first["addr"]
@@ -284,28 +282,34 @@ fn ps_inspect_and_unknown_endpoints_get_403_without_a_rule() {
 #[test]
 fn bad_policy_stops_the_proxy_with_a_clear_error() {
     let cases = [
+        (None, "PROXY_POLICY"),
+        (Some(""), "PROXY_POLICY"),
         (
-            "rules: [{resource: container, actions: [delete], name: '(', effect: deny}]",
+            Some("rules: [{resource: container, actions: [delete], name: '(', effect: deny}]"),
             "rule 1: bad name regex",
         ),
         (
-            "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            Some(
+                "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            ),
             "rule 1: bad label env regex",
         ),
         (
-            "rules: [{resource: spaceship, actions: [delete], effect: deny}]",
+            Some("rules: [{resource: spaceship, actions: [delete], effect: deny}]"),
             "unknown variant `spaceship`",
         ),
         (
-            "rules: [{resource: container, actions: [launch], effect: deny}]",
+            Some("rules: [{resource: container, actions: [launch], effect: deny}]"),
             "rule 1: unknown action \"launch\"",
         ),
     ];
     for (policy, expected) in cases {
-        let file = Temp(std::env::temp_dir().join(format!("{}.yaml", prefix())));
-        std::fs::write(&file.0, policy).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
-            .env("PROXY_CONFIG", &file.0)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dockward"));
+        match policy {
+            Some(policy) => cmd.env("PROXY_POLICY", policy),
+            None => cmd.env_remove("PROXY_POLICY"),
+        };
+        let mut child = cmd
             .env("PROXY_LISTEN", "127.0.0.1:0")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -319,9 +323,12 @@ fn bad_policy_stops_the_proxy_with_a_clear_error() {
         let out = child.wait_with_output().unwrap();
         assert!(
             exited && !out.status.success(),
-            "proxy kept running with {policy}"
+            "proxy kept running with {policy:?}"
         );
         assert_stderr(&out, expected);
+        if policy.is_some_and(|p| !p.is_empty()) {
+            assert_stderr(&out, "invalid policy");
+        }
     }
 }
 

@@ -496,7 +496,12 @@ rules:
 
     #[test]
     fn example_policy_allows_crud_except_on_deployment_resources() {
-        let policy = parse(include_str!("../example/config.yaml")).unwrap();
+        let compose: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(include_str!("../example/compose.yaml")).unwrap();
+        let policy = compose["services"]["dockward"]["environment"]["PROXY_POLICY"]
+            .as_str()
+            .expect("the example compose file sets PROXY_POLICY");
+        let policy = parse(policy).unwrap();
         let allowed = |resource, action, target: Option<&str>| {
             let req = Request {
                 resource,

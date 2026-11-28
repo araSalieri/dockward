@@ -3,9 +3,39 @@ services:
   dockward:
     build: ..
     restart: unless-stopped
+    environment:
+      # The policy. Edit it, then run docker compose up -d. Write a $ in a regex as $$.
+      PROXY_POLICY: |
+        # Hermes may do CRUD on everything except deployment-* containers and images, which it can only see.
+        # Anything no rule allows is denied, and a matching deny beats any allow.
+        # prune is left out for every resource: it has no target, so it could remove deployment resources.
+        rules:
+          - resource: container
+            actions: [list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, wait]
+            effect: allow
+          - resource: container
+            actions: [create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, archive-read, archive-write]
+            name: deployment-.*
+            effect: deny
+          - resource: image
+            actions: [list, inspect, create, pull, push, tag, build, delete]
+            effect: allow
+          # pull, build and commit (create) can overwrite a deployment tag too.
+          - resource: image
+            actions: [create, pull, push, tag, build, delete]
+            name: deployment-.*
+            effect: deny
+          - resource: volume
+            actions: [list, inspect, create, delete]
+            effect: allow
+          - resource: network
+            actions: [list, inspect, create, delete, connect, disconnect]
+            effect: allow
+          - resource: system
+            actions: [info, events, df]
+            effect: allow
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./config.yaml:/config.yaml:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
