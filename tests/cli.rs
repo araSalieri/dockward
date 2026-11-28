@@ -690,3 +690,61 @@ rules:
         assert!(Containers::exists(&scratch));
     }
 }
+
+#[test]
+fn create_body_is_read_the_way_the_daemon_reads_it() {
+    let p = prefix();
+    let name = format!("{p}-x");
+    let _guard = Containers(vec![name.clone()]);
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [create], effect: allow}
+  - {resource: container, actions: [create], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+    let create = |body: &str| {
+        send(
+            &proxy,
+            &format!(
+                "POST /v1.45/containers/create?name={name} HTTP/1.1\r\nContent-Type: application/json"
+            ),
+            body,
+        )
+    };
+    // (body, what the 403 says)
+    let cases = [
+        // Go matches field names case-insensitively
+        (
+            r#"{"Image":"busybox","labels":{"env":"prod"}}"#,
+            "denied by rule 2",
+        ),
+        // and lets a repeated key win or merge, at any level
+        (
+            r#"{"Image":"busybox","Labels":{},"Labels":{"env":"prod"}}"#,
+            "duplicate key",
+        ),
+        (
+            r#"{"Image":"busybox","LABELS":{},"labels":{"env":"prod"}}"#,
+            "duplicate key",
+        ),
+        (
+            r#"{"Image":"busybox","HostConfig":{"Privileged":false,"privileged":true}}"#,
+            "duplicate key",
+        ),
+        // Go folds some non-ASCII letters too: `ſ` matches `s`
+        (
+            r#"{"Image":"busybox","Labelſ":{"env":"prod"}}"#,
+            "non-ASCII key",
+        ),
+        ("not json", "bad create body"),
+    ];
+    for (body, reason) in cases {
+        let resp = create(body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
+        assert!(resp.contains(reason), "{body}: {resp}");
+        assert!(!Containers::exists(&name), "{body}");
+    }
+    let resp = create(r#"{"Image":"busybox","Labels":{"env":"preprod"}}"#);
+    assert!(resp.starts_with("HTTP/1.1 201"), "{resp}");
+}

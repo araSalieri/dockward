@@ -13,11 +13,11 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::{TcpListener, UnixStream};
 
-use crate::audit;
 use crate::classify::{Classified, classify};
 use crate::config::Config;
 use crate::policy::{self, Decision, Target, decide};
 use crate::resolve::resolve;
+use crate::{audit, json};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
@@ -148,13 +148,14 @@ async fn read_json(req: &mut Request<Body>) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .to_bytes();
     *req.body_mut() = Either::Right(Full::new(bytes.clone()));
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    json::parse(&bytes)
 }
 
 /// A container create is checked against the requested name and the labels it asks for.
 fn create_target(r: &policy::Request, body: &Value) -> Result<Vec<Target>, String> {
     let labels: Option<HashMap<String, String>> =
-        serde_json::from_value(body["Labels"].clone()).map_err(|e| format!("Labels: {e}"))?;
+        serde_json::from_value(json::field(body, "Labels").clone())
+            .map_err(|e| format!("Labels: {e}"))?;
     Ok(vec![Target {
         name: r.target.clone().unwrap_or_default(),
         labels: labels.unwrap_or_default(),
