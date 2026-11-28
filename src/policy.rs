@@ -494,7 +494,7 @@ rules:
     }
 
     #[test]
-    fn example_policy_allows_crud_except_on_deployment_resources() {
+    fn example_policy_allows_reads_and_crud_on_testing_containers() {
         let compose: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(include_str!("../example/compose.yaml")).unwrap();
         let policy = compose["services"]["dockward"]["environment"]["PROXY_POLICY"]
@@ -513,38 +513,38 @@ rules:
         use Resource::*;
         for (resource, action, target, want) in [
             (Container, "list", None, true),
-            (Container, "create", Some("scratch"), true),
-            (Container, "delete", Some("scratch"), true),
-            (Container, "exec", Some("scratch"), true),
             (Container, "inspect", Some("deployment-api"), true),
             (Container, "logs", Some("deployment-api"), true),
-            (Container, "wait", Some("deployment-api"), true),
+            (Container, "archive-read", Some("deployment-api"), true),
+            (Container, "create", Some("testing-x"), true),
+            (Container, "start", Some("testing-x"), true),
+            (Container, "attach", Some("testing-x"), true),
+            (Container, "rename", Some("testing-x"), true),
+            (Container, "delete", Some("testing-x"), true),
+            (Container, "exec", Some("testing-x"), false),
+            (Container, "archive-write", Some("testing-x"), false),
+            // only testing-* can be changed, and the prefix must match from the start
+            (Container, "create", Some("scratch"), false),
+            (Container, "create", Some("my-testing-x"), false),
             (Container, "delete", Some("deployment-api"), false),
-            (Container, "create", Some("deployment-api"), false),
-            (Container, "exec", Some("deployment-api"), false),
             (Container, "stop", Some("deployment-api"), false),
             (Container, "rename", Some("deployment-api"), false),
-            (Container, "archive-read", Some("deployment-api"), false),
-            (Image, "pull", Some("busybox:latest"), true),
-            (Image, "delete", Some("busybox:latest"), true),
-            (Image, "inspect", Some("deployment-api:latest"), true),
-            // pull, build and commit could overwrite a deployment tag too
-            (Image, "pull", Some("deployment-api:latest"), false),
-            (Image, "build", Some("deployment-api:latest"), false),
-            (Image, "create", Some("deployment-api:latest"), false),
-            (Image, "tag", Some("deployment-api:latest"), false),
-            (Image, "push", Some("deployment-api:latest"), false),
-            (Image, "delete", Some("deployment-api:latest"), false),
-            (Volume, "create", Some("data"), true),
-            (Volume, "delete", Some("data"), true),
-            (Network, "create", Some("net"), true),
-            (Network, "connect", Some("net"), true),
-            // prune has no target, so it could remove deployment resources
+            (Image, "list", None, true),
+            (Image, "inspect", Some("busybox:latest"), true),
+            (Image, "pull", Some("busybox:latest"), false),
+            (Image, "build", Some("testing-x:latest"), false),
+            (Image, "create", Some("testing-x:latest"), false),
+            (Image, "delete", Some("busybox:latest"), false),
+            (Volume, "list", None, true),
+            (Volume, "create", Some("data"), false),
+            (Network, "inspect", Some("net"), true),
+            (Network, "create", Some("net"), false),
+            (Network, "connect", Some("net"), false),
             (Container, "prune", None, false),
             (Image, "prune", None, false),
-            (Volume, "prune", None, false),
-            (Network, "prune", None, false),
             (System, "info", None, true),
+            (System, "events", None, true),
+            (System, "df", None, false),
         ] {
             assert_eq!(
                 allowed(resource, action, target),
