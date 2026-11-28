@@ -1339,3 +1339,80 @@ rules:
     );
     assert!(resp.starts_with("HTTP/1.1 201"), "{resp}");
 }
+
+/// A proxy that allows every container create, in front of a fake daemon that answers `_ping`
+/// (the CLI gives up without it) and fails anything else with "fake daemon got ...".
+/// So a create the guard lets through never reaches the real daemon.
+fn create_proxy_with_fake_daemon() -> Proxy {
+    use std::io::{Read, Write};
+    let socket = std::env::temp_dir().join(format!("{}-fake.sock", prefix()));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().map_while(Result::ok) {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let line = head.lines().next().unwrap_or("").to_string();
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            let _ = conn.read_exact(&mut vec![0; len]);
+            let resp = if line.contains("/_ping") {
+                let body = if line.starts_with("HEAD") { "" } else { "OK" };
+                format!(
+                    "HTTP/1.1 200 OK\r\nApi-Version: 1.45\r\nOstype: linux\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}"
+                )
+            } else {
+                let body =
+                    serde_json::json!({ "message": format!("fake daemon got {line}") }).to_string();
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+    Proxy::start_with(
+        "rules: [{resource: container, actions: [create], effect: allow}]",
+        &[("DOCKER_SOCKET", socket.as_os_str())],
+    )
+}
+
+#[test]
+fn create_escape_hatches_are_always_rejected() {
+    let proxy = create_proxy_with_fake_daemon();
+    for (flags, field) in [
+        (&["--privileged"][..], "Privileged"),
+        (&["--cap-add", "NET_ADMIN"], "CapAdd"),
+        (&["--device", "/dev/null:/dev/xnull"], "Devices"),
+        (&["--pid", "host"], "PidMode"),
+        (&["--ipc", "host"], "IpcMode"),
+        (&["--network", "host"], "NetworkMode"),
+        (&["--security-opt", "seccomp=unconfined"], "SecurityOpt"),
+        (&["--security-opt", "apparmor=unconfined"], "SecurityOpt"),
+    ] {
+        let out = proxy.docker(&[&["run", "--rm"], flags, &["busybox", "true"]].concat());
+        assert!(!out.status.success(), "{flags:?} was allowed");
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+    // the rules allow it, so a plain create gets through
+    let out = proxy.docker(&["create", "busybox"]);
+    assert!(
+        stderr(&out).contains("fake daemon got POST"),
+        "{}",
+        stderr(&out)
+    );
+}

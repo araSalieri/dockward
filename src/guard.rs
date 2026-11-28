@@ -14,6 +14,55 @@ pub fn exec(body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects a container create body that escapes to the host, whatever the rules say.
+/// The error names the field that caused it.
+pub fn create(v: &Value) -> Result<(), String> {
+    let Some(hc) = field(v, "HostConfig")?.filter(|hc| !hc.is_null()) else {
+        return Ok(());
+    };
+    let never = |f: &str| Err(format!("HostConfig.{f} is never allowed"));
+    // null, false and empty are what the CLI sends when a flag is not used
+    let set = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    for f in ["Privileged", "CapAdd", "Devices"] {
+        if field(hc, f)?.is_some_and(set) {
+            return never(f);
+        }
+    }
+    for f in ["PidMode", "IpcMode", "NetworkMode", "UTSMode"] {
+        let mode = field(hc, f)?.and_then(Value::as_str).unwrap_or("");
+        if mode.eq_ignore_ascii_case("host") {
+            return never(&format!("{f} {mode}"));
+        }
+    }
+    for opt in strings(field(hc, "SecurityOpt")?, "SecurityOpt")? {
+        let o = opt.to_ascii_lowercase();
+        // the daemon still takes the old `key:value` form
+        if ["seccomp", "apparmor"]
+            .iter()
+            .any(|k| [format!("{k}=unconfined"), format!("{k}:unconfined")].contains(&o))
+        {
+            return never(&format!("SecurityOpt {opt}"));
+        }
+    }
+    Ok(())
+}
+
+/// A string array field, or no strings when it is missing or null.
+fn strings<'a>(v: Option<&'a Value>, name: &str) -> Result<Vec<&'a str>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|s| s.as_str().ok_or(format!("{name} has a non-string entry")))
+            .collect(),
+        Some(_) => Err(format!("{name} is not an array")),
+    }
+}
+
 /// Parses a JSON body the way the daemon reads it. Go matches keys case-insensitively, keeps the
 /// last duplicate and merges repeated objects, while serde keeps only the last, so the proxy would
 /// check something else than the daemon gets. A body with keys that fold to the same name, at any

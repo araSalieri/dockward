@@ -4,7 +4,7 @@ use hyper::Method;
 use serde_json::{Map, Value};
 
 use crate::config::{ACTIONS, Resource};
-use crate::guard::{field, parse};
+use crate::guard::{create, field, parse};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -171,6 +171,9 @@ fn strip_version(path: &str) -> &str {
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
 pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
     let v = parse(body)?;
+    if r.resource == Resource::Container && r.action == "create" {
+        create(&v)?;
+    }
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
         let opts = field(&v, "DriverOpts")?;
