@@ -1,6 +1,6 @@
 use hyper::Method;
 
-use crate::config::Resource;
+use crate::config::{ACTIONS, Resource};
 use crate::policy::Request;
 
 #[derive(Debug)]
@@ -33,6 +33,20 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
+        (
+            "POST",
+            [
+                "containers",
+                id,
+                action @ ("start" | "stop" | "restart" | "kill" | "pause" | "unpause" | "update"),
+            ],
+        )
+        | ("GET", ["containers", id, action @ ("top" | "stats")]) => ACTIONS
+            .iter()
+            .find(|a| *a == action)
+            .map_or(Classified::Unknown, |a| {
+                checked(Resource::Container, a, Some(id))
+            }),
         _ => Classified::Unknown,
     }
 }

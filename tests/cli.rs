@@ -473,3 +473,57 @@ rules:
     let out = proxy.docker(&["rm", &preprod]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn lifecycle_verbs_follow_their_rules() {
+    let p = prefix();
+    let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
+    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    for name in [&deployment, &scratch] {
+        let out = Command::new("docker")
+            .args(["run", "-d", "--name", name, "busybox", "sleep", "300"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "run {name}: {}", stderr(&out));
+    }
+    let verbs = "[start, stop, restart, kill, pause, unpause, update, top, stats]";
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: {verbs}, effect: allow}}
+  - {{resource: container, actions: {verbs}, name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    // in an order that works on a running container
+    let commands: &[&[&str]] = &[
+        &["top"],
+        &["stats", "--no-stream"],
+        &["pause"],
+        &["unpause"],
+        &["update", "--restart", "no"],
+        &["restart", "-t", "0"],
+        &["stop", "-t", "0"],
+        &["start"],
+        &["kill"],
+    ];
+    for cmd in commands {
+        let run = |name: &str| proxy.docker(&[*cmd, &[name][..]].concat());
+        let out = run(&deployment);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{cmd:?} {deployment}: {}",
+            stderr(&out)
+        );
+        let out = run(&scratch);
+        assert!(out.status.success(), "{cmd:?} {scratch}: {}", stderr(&out));
+    }
+
+    // a verb no rule names stays denied
+    let proxy = Proxy::start("rules: [{resource: container, actions: [start], effect: allow}]");
+    let out = proxy.docker(&["stop", &scratch]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows container stop"),
+        "{}",
+        stderr(&out)
+    );
+}

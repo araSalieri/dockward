@@ -37,6 +37,48 @@ pub const ACTIONS: &[&str] = &[
     "df",
 ];
 
+/// What each alias expands to. `delete` is both a verb and an alias. `prune` is in no alias
+/// because it removes resources without naming them, so name rules can't protect them.
+const ALIASES: &[(&str, &[&str])] = &[
+    (
+        "read",
+        &[
+            "list",
+            "inspect",
+            "logs",
+            "stats",
+            "top",
+            "archive-read",
+            "info",
+            "events",
+            "df",
+        ],
+    ),
+    (
+        "write",
+        &[
+            "create",
+            "start",
+            "stop",
+            "restart",
+            "kill",
+            "pause",
+            "unpause",
+            "rename",
+            "update",
+            "archive-write",
+            "commit",
+            "pull",
+            "push",
+            "tag",
+            "build",
+            "connect",
+            "disconnect",
+        ],
+    ),
+    ("delete", &["delete"]),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resource {
@@ -114,9 +156,12 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
 }
 
 fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
+    let mut actions = Vec::new();
     for a in &r.actions {
-        if !ACTIONS.contains(&a.as_str()) {
-            return Err(format!("rule {n}: unknown action {a:?}"));
+        match ALIASES.iter().find(|(alias, _)| alias == a) {
+            Some((_, verbs)) => actions.extend(verbs.iter().map(|v| v.to_string())),
+            None if ACTIONS.contains(&a.as_str()) => actions.push(a.clone()),
+            None => return Err(format!("rule {n}: unknown action {a:?}")),
         }
     }
     let full = |p: &str, what: &str| {
@@ -148,7 +193,7 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
     text += ")";
     Ok(Rule {
         resource: r.resource,
-        actions: r.actions,
+        actions,
         name,
         labels,
         effect: r.effect,

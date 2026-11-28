@@ -211,6 +211,62 @@ rules:
     }
 
     #[test]
+    fn aliases_expand_to_fixed_verb_sets() {
+        let sets: &[(&str, &[&str])] = &[
+            (
+                "read",
+                &[
+                    "list",
+                    "inspect",
+                    "logs",
+                    "stats",
+                    "top",
+                    "archive-read",
+                    "info",
+                    "events",
+                    "df",
+                ],
+            ),
+            (
+                "write",
+                &[
+                    "create",
+                    "start",
+                    "stop",
+                    "restart",
+                    "kill",
+                    "pause",
+                    "unpause",
+                    "rename",
+                    "update",
+                    "archive-write",
+                    "commit",
+                    "pull",
+                    "push",
+                    "tag",
+                    "build",
+                    "connect",
+                    "disconnect",
+                ],
+            ),
+            ("delete", &["delete"]),
+        ];
+        for &(alias, verbs) in sets {
+            let policy =
+                format!("rules: [{{resource: container, actions: [{alias}], effect: allow}}]");
+            for &action in crate::config::ACTIONS {
+                let d = check(&policy, action, Some("x"));
+                assert_eq!(
+                    d.allow,
+                    verbs.contains(&action),
+                    "{alias} {action}: {}",
+                    d.reason
+                );
+            }
+        }
+    }
+
+    #[test]
     fn deny_reason_names_the_rule() {
         let d = check(POLICY, "delete", Some("deployment-x"));
         assert_eq!(
