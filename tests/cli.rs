@@ -1857,7 +1857,7 @@ fn binds_need_the_bind_path_allowlist() {
     let _vols = Removed("volume", vec![vol.clone(), vol2.clone()]);
     let _made = Containers(vec![name.clone()]);
     let proxy = Proxy::start(&format!(
-        "rules: [{{resource: container, actions: [create], effect: allow}}]\n{allow}"
+        "rules: [{{resource: container, actions: [create], effect: allow}}, {{resource: volume, actions: [create], name: '{p}-.*', effect: allow}}]\n{allow}"
     ));
     let out = proxy.docker(&[
         "create",
@@ -1880,6 +1880,59 @@ fn binds_need_the_bind_path_allowlist() {
     assert!(out.status.success(), "{}", stderr(&out));
     drop(_made);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn mounting_a_named_volume_needs_volume_create() {
+    let p = prefix();
+    let [name, protected, vol] = [
+        format!("{p}-x"),
+        format!("{p}-deployment-data"),
+        format!("{p}-vol"),
+    ];
+    // declared first so they drop last, after the container is gone
+    let _protected = Removed::create("volume", std::slice::from_ref(&protected));
+    let other = format!("other-{p}");
+    let _vol = Removed("volume", vec![vol.clone(), other.clone()]);
+    let _made = Containers(vec![name.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [create], effect: allow}}
+  - {{resource: volume, actions: [create], name: "{p}-.*", effect: allow}}
+  - {{resource: volume, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    // mounting a missing volume creates it, so a protected one can't be mounted either
+    for (flags, reason) in [
+        (["-v", &format!("{protected}:/d")], "denied by rule 3"),
+        (
+            ["--mount", &format!("type=volume,src={protected},dst=/d")],
+            "denied by rule 3",
+        ),
+        (
+            ["-v", &format!("{other}:/d")],
+            "no rule allows volume create",
+        ),
+    ] {
+        let out = proxy.docker(&[&["create", "--name", &name], &flags[..], &["busybox"]].concat());
+        assert!(stderr(&out).contains(reason), "{flags:?}: {}", stderr(&out));
+        assert!(!Containers::exists(&name));
+    }
+    // allowed names and anonymous volumes get through
+    let out = proxy.docker(&[
+        "create",
+        "--name",
+        &name,
+        "-v",
+        &format!("{vol}:/a"),
+        "--mount",
+        "type=volume,dst=/b",
+        "-v",
+        "/c",
+        "busybox",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]
@@ -1954,7 +2007,7 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
         &proxy.addr,
         "POST",
         path,
-        r#"{"Image":"busybox","HostConfig":{"NetworkMode":"bridge","PidMode":"","VolumesFrom":null,"MaskedPaths":null,"Mounts":[{"Type":"volume","Source":"v","Target":"/v","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{}}}}]}}"#,
+        r#"{"Image":"busybox","HostConfig":{"NetworkMode":"bridge","PidMode":"","VolumesFrom":null,"MaskedPaths":null,"Mounts":[{"Type":"volume","Target":"/v","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{}}}}]}}"#,
     );
     assert!(resp.contains("fake daemon got POST"), "{resp}");
     // and so do the spellings of no-new-privileges

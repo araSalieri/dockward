@@ -322,15 +322,17 @@ fn has_tag(r: &str) -> bool {
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
+/// Container create also checks volume `create` on each named volume it mounts, since mounting a missing one creates it.
 pub fn body_checks(
     r: Request,
     body: &[u8],
     bind_paths: &[BindPath],
 ) -> Result<Vec<(Request, Option<Target>)>, String> {
     let v = parse(body)?;
-    if r.resource == Resource::Container && r.action == "create" {
-        create(&v, bind_paths)?;
-    }
+    let volumes = match (r.resource, r.action) {
+        (Resource::Container, "create") => create(&v, bind_paths)?,
+        _ => Vec::new(),
+    };
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
         if r.resource == Resource::Volume && has_opts(field(&v, "DriverOpts")?) {
@@ -353,7 +355,15 @@ pub fn body_checks(
             target: Some(target.name.clone()),
             ..r
         };
-        return Ok(vec![(r, Some(target))]);
+        let volumes = volumes.into_iter().map(|name| {
+            let r = Request {
+                resource: Resource::Volume,
+                action: "create",
+                target: Some(name),
+            };
+            (r, None)
+        });
+        return Ok([(r, Some(target))].into_iter().chain(volumes).collect());
     }
     let container = field(&v, "Container")?
         .and_then(Value::as_str)

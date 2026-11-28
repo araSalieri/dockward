@@ -16,11 +16,12 @@ pub fn exec(body: &[u8]) -> Result<(), String> {
 }
 
 /// Rejects a container create body that escapes to the host, whatever the rules say.
-/// The error names the field that caused it.
-pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
+/// The error names the field that caused it. Returns the named volumes it mounts.
+pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<Vec<String>, String> {
     let Some(hc) = field(v, "HostConfig")?.filter(|hc| !hc.is_null()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let mut volumes = Vec::new();
     let never = |f: &str| Err(format!("HostConfig.{f} is never allowed"));
     // null, false and empty are what the CLI sends when a flag is not used
     let set = |v: &Value| match v {
@@ -96,6 +97,8 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
             .is_some_and(|o| o.split(',').any(|o| o == "ro"));
         if src.contains('/') {
             bind(src, ro, "Binds")?;
+        } else if !src.is_empty() {
+            volumes.push(src.to_string());
         }
     }
     for m in field(hc, "Mounts")?
@@ -122,11 +125,15 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
                 if has_opts(opts) {
                     return never("Mounts volume DriverConfig.Options");
                 }
+                // no source is an anonymous volume
+                if !source.is_empty() {
+                    volumes.push(source.to_string());
+                }
             }
             t => return never(&format!("Mounts type {t:?}")),
         }
     }
-    Ok(())
+    Ok(volumes)
 }
 
 /// True when a driver options field is set to something other than null or `{}`.

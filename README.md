@@ -58,7 +58,7 @@ Container create (`docker create` and `docker run`) is rejected whatever the rul
 - `Mounts` of a type other than `bind`, `volume` or `tmpfs`, and volume mounts with driver options (local options `type=none,o=bind,device=/` are a host bind)
 - host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`, or that are read-write on a path that is only allowed read-only
 
-Named volumes and tmpfs mounts are always allowed. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
+Tmpfs mounts and anonymous volumes are always allowed. A named volume, from `-v name:/path` or `--mount type=volume,src=name`, needs volume `create` allowed on that name, since mounting a missing volume creates it. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
 
 ```yaml
 bind_paths:                    # optional, empty by default: no host binds
