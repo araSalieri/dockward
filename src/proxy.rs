@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,18 +9,18 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, UnixStream};
 
-use crate::classify::{Classified, classify};
+use crate::audit;
+use crate::classify::{Classified, body_checks, classify};
 use crate::config::Config;
-use crate::policy::{self, Decision, Target, decide};
+use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
 use crate::resolve::resolve;
-use crate::{audit, json};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
-/// Request bodies the proxy reads (container create) are small JSON documents.
+/// Create and connect bodies are small JSON documents.
 const MAX_BODY: usize = 1 << 20;
 
 pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathBuf>) {
@@ -34,6 +33,7 @@ pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathB
             let svc = service_fn(move |req| handle(req, config.clone(), socket.clone()));
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
@@ -44,8 +44,9 @@ async fn handle(
     config: Arc<Config>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
-    let mut req = req.map(Either::Left);
+    let req = req.map(Either::Left);
     let path = req.uri().path().to_string();
+    let classified = classify(req.method(), &path, req.uri().query());
     // The daemon lets form body params override the query string the rules saw. The CLI never sends forms.
     let form = req.headers().get_all(CONTENT_TYPE).iter().any(|v| {
         v.to_str().map_or(true, |v| {
@@ -55,8 +56,28 @@ async fn handle(
                 .any(|f| media.eq_ignore_ascii_case(f))
         })
     });
-    let (checked, decision) = match classify(req.method(), &path, req.uri().query()) {
-        _ if form => (None, denied("denied: form bodies are not allowed".into())),
+    let (mut req, body) = match classified {
+        Classified::WithBody(_) => {
+            let (parts, b) = req.into_parts();
+            let bytes = Limited::new(b, MAX_BODY)
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|e| format!("cannot read request body: {e}"));
+            let full = Full::new(bytes.clone().unwrap_or_default());
+            (Request::from_parts(parts, Either::Right(full)), Some(bytes))
+        }
+        _ => (req, None),
+    };
+    let (checked, decision) = match classified {
+        _ if form => (
+            None,
+            Decision {
+                allow: false,
+                rule: None,
+                reason: "denied: form bodies are not allowed".into(),
+            },
+        ),
         Classified::Open => (
             None,
             Decision {
@@ -67,27 +88,71 @@ async fn handle(
         ),
         Classified::Unknown => (
             None,
-            denied("denied: endpoint not covered by any rule".into()),
+            Decision {
+                allow: false,
+                rule: None,
+                reason: "denied: endpoint not covered by any rule".into(),
+            },
         ),
-        Classified::Checked(r) => check_all(vec![r], &config, &socket).await,
-        Classified::All(rs) => check_all(rs, &config, &socket).await,
-        Classified::Create(r) => {
-            let d = match read_json(&mut req)
-                .await
-                .and_then(|body| create_target(&r, &body))
+        Classified::Blocked => (
+            None,
+            Decision {
+                allow: false,
+                rule: None,
+                reason: "denied: swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc endpoints are always denied".into(),
+            },
+        ),
+        Classified::Checked(r) => {
+            let mut d = check(&r, None, &config, &socket).await;
+            if d.allow
+                && r.action == "exec"
+                && let Err(reason) = guard_exec(&mut req).await
             {
-                Ok(t) => decide(&r, &t, &config),
-                Err(e) => denied(format!("denied: bad create body: {e}")),
-            };
+                d = Decision {
+                    allow: false,
+                    rule: None,
+                    reason: format!("denied: {reason}"),
+                };
+            }
             (Some(r), d)
         }
+        Classified::WithBody(r) => {
+            match body
+                .expect("body read for WithBody")
+                .and_then(|b| body_checks(r.clone(), &b))
+            {
+                Err(e) => (
+                    Some(r),
+                    Decision {
+                        allow: false,
+                        rule: None,
+                        reason: format!("denied: {e}"),
+                    },
+                ),
+                Ok(checks) => check_each(checks, &config, &socket).await,
+            }
+        }
+        Classified::All(checks) => check_each(checks, &config, &socket).await,
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
     if !decision.allow {
         return Ok(message(StatusCode::FORBIDDEN, &decision.reason));
     }
+    let client_upgrade = hyper::upgrade::on(&mut req);
     Ok(match forward(req, &socket).await {
-        Ok(resp) => resp.map(Either::Left),
+        Ok(mut resp) => {
+            // attach and exec hijack the connection: once both sides switch, pipe raw bytes both ways
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let daemon_upgrade = hyper::upgrade::on(&mut resp);
+                tokio::spawn(async move {
+                    if let (Ok(c), Ok(d)) = (client_upgrade.await, daemon_upgrade.await) {
+                        let _ =
+                            copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(d)).await;
+                    }
+                });
+            }
+            resp.map(Either::Left)
+        }
         Err(e) => message(
             StatusCode::BAD_GATEWAY,
             &format!("proxy: docker socket: {e}"),
@@ -95,71 +160,59 @@ async fn handle(
     })
 }
 
-/// Decides each request in turn and stops at the first deny.
-/// Returns the decision and the request it is about, for the audit log.
-async fn check_all(
-    rs: Vec<policy::Request>,
+/// Looks up the request's target on the daemon, unless `given`, then applies the rules.
+async fn check(
+    r: &PolicyRequest,
+    given: Option<Target>,
     config: &Config,
     socket: &Path,
-) -> (Option<policy::Request>, Decision) {
-    let mut out = (None, denied("denied: nothing to check".into()));
-    for r in rs {
-        let targets = match &r.target {
-            // A create names something that doesn't exist yet: check the name as written.
-            Some(name) if r.action == "create" => Ok(vec![Target {
-                name: name.clone(),
-                labels: Default::default(),
-            }]),
-            None => Ok(Vec::new()),
-            Some(id) => resolve(socket, r.resource, id).await,
-        };
-        let d = match targets {
-            Ok(t) => decide(&r, &t, config),
-            Err(e) => denied(format!(
-                "denied: cannot look up {}: {e}",
-                r.resource.as_str()
-            )),
-        };
-        let allow = d.allow;
-        if out.0.is_none() || !allow {
-            out = (Some(r), d);
-        }
-        if !allow {
+) -> Decision {
+    let targets = match (given, &r.target) {
+        (Some(t), _) => Ok(vec![t]),
+        (None, None) => Ok(Vec::new()),
+        (None, Some(id)) => resolve(socket, r.resource, id).await,
+    };
+    match targets {
+        Ok(t) => decide(r, &t, config),
+        Err(e) => Decision {
+            allow: false,
+            rule: None,
+            reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
+        },
+    }
+}
+
+/// Applies each check in turn and stops at the first deny.
+/// Returns that deny, or the first allow, with the request it is about.
+async fn check_each(
+    checks: Vec<(PolicyRequest, Option<Target>)>,
+    config: &Config,
+    socket: &Path,
+) -> (Option<PolicyRequest>, Decision) {
+    let mut first = None;
+    let mut denied = None;
+    for (r, given) in checks {
+        let d = check(&r, given, config, socket).await;
+        if !d.allow {
+            denied = Some((r, d));
             break;
         }
+        first.get_or_insert((r, d));
     }
-    out
+    let (r, d) = denied.or(first).expect("at least one check");
+    (Some(r), d)
 }
 
-fn denied(reason: String) -> Decision {
-    Decision {
-        allow: false,
-        rule: None,
-        reason,
-    }
-}
-
-/// Reads a JSON request body and puts the bytes back, so the request can still be forwarded.
-async fn read_json(req: &mut Request<Body>) -> Result<Value, String> {
+/// Buffers the exec create body and rejects `Privileged`, whatever the rules say.
+async fn guard_exec(req: &mut Request<Body>) -> Result<(), String> {
     let body = std::mem::replace(req.body_mut(), Either::Right(Full::default()));
-    let bytes = Limited::new(body, MAX_BODY)
+    let bytes = Limited::new(body, 1 << 20)
         .collect()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("cannot read exec body: {e}"))?
         .to_bytes();
     *req.body_mut() = Either::Right(Full::new(bytes.clone()));
-    json::parse(&bytes)
-}
-
-/// A container create is checked against the requested name and the labels it asks for.
-fn create_target(r: &policy::Request, body: &Value) -> Result<Vec<Target>, String> {
-    let labels: Option<HashMap<String, String>> =
-        serde_json::from_value(json::field(body, "Labels").clone())
-            .map_err(|e| format!("Labels: {e}"))?;
-    Ok(vec![Target {
-        name: r.target.clone().unwrap_or_default(),
-        labels: labels.unwrap_or_default(),
-    }])
+    crate::guard::exec(&bytes)
 }
 
 async fn forward(
@@ -168,7 +221,7 @@ async fn forward(
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
+    tokio::spawn(conn.with_upgrades());
     Ok(sender.send_request(req).await?)
 }
 

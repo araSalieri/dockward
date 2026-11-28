@@ -1,7 +1,7 @@
 mod audit;
 mod classify;
 mod config;
-mod json;
+mod guard;
 mod policy;
 mod proxy;
 mod resolve;
