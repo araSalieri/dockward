@@ -1582,8 +1582,8 @@ fn commit_needs_the_source_container_and_the_new_image_name() {
     let proxy = Proxy::start(&format!(
         r#"
 rules:
-  - {{resource: container, actions: [commit], effect: allow}}
-  - {{resource: container, actions: [commit], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: container, actions: [commit, archive-read], effect: allow}}
+  - {{resource: container, actions: [read], name: "{p}-deployment-.*", effect: deny}}
   - {{resource: image, actions: [create], name: "{p}-.*", effect: allow}}
   - {{resource: image, actions: [create], name: "{p}-deployment-.*", effect: deny}}
 "#
