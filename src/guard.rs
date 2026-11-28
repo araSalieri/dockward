@@ -112,7 +112,8 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<Vec<String>, String>
                 bind(source, ro, "Mounts")?
             }
             "tmpfs" => {}
-            // local driver opts `type=none,o=bind,device=/` make a host bind
+            // Local driver opts `type=none,o=bind,device=/` make a host bind.
+            // shortcut: denies any driver options, allowlist them if a client needs some.
             "volume" => {
                 let opts = match field(m, "VolumeOptions")? {
                     Some(vo) if !vo.is_null() => match field(vo, "DriverConfig")? {

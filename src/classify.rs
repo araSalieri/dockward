@@ -122,7 +122,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
         }
         // A repository and tag in the query name one image. `None` (both carry a tag) is denied.
         ("POST", ["images", "create"]) => match tagged(get("fromImage"), get("tag")) {
-            // `fromSrc` imports are not covered.
+            // shortcut: `fromSrc` imports (docker import) are denied, map them to an action if a client needs them.
             _ if get("fromImage").is_empty() => Classified::Unknown,
             Some(name) if has_tag(&name) => Classified::All(vec![as_written(
                 Resource::Image,
