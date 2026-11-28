@@ -586,11 +586,15 @@ rules:
   - {{resource: volume, actions: [create], name: "{p}-deployment-.*", effect: deny}}
 "#
     ));
-    // Docker reads `name` as `Name` and the last one wins.
-    let body = format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#);
-    let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
-    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-    assert!(resp.contains(r#"must be spelled \"Name\""#), "{resp}");
+    // Docker reads `name` as `Name`, and with both the last one wins.
+    for (body, reason) in [
+        (format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#), "repeated key"),
+        (format!(r#"{{"name": "{deployment}"}}"#), "must be spelled"),
+    ] {
+        let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains(reason), "{resp}");
+    }
     assert!(!Removed::exists("volume", &deployment));
     assert!(!Removed::exists("volume", &ok));
 }
@@ -784,4 +788,24 @@ rules:
         let resp = raw_request(&proxy.addr, "POST", path, "");
         assert!(resp.starts_with("HTTP/1.1 502"), "{path}: {resp}");
     }
+}
+
+#[test]
+fn create_bodies_with_repeated_keys_are_denied() {
+    let p = prefix();
+    let name = format!("{p}-x");
+    let _made = Removed("volume", vec![name.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: volume, actions: [create], name: "{p}-.*", effect: allow}}
+  - {{resource: volume, actions: [create], labels: {{env: prod}}, effect: deny}}
+"#
+    ));
+    // Docker merges repeated objects, so the volume would get env=prod.
+    let body = format!(r#"{{"Name": "{name}", "Labels": {{"env": "prod"}}, "Labels": {{}}}}"#);
+    let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("repeated"), "{resp}");
+    assert!(!Removed::exists("volume", &name));
 }
