@@ -15,8 +15,10 @@ use crate::policy::Target;
 /// by calling inspect on the daemon. A 404 falls back to the identifier as written.
 /// Any other failure is an error, and the caller denies the request.
 pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<Target>, String> {
-    let path = match resource {
-        Resource::Container => format!("/containers/{id}/json"),
+    let (path, labels) = match resource {
+        Resource::Container => (format!("/containers/{id}/json"), "/Config/Labels"),
+        Resource::Volume => (format!("/volumes/{id}"), "/Labels"),
+        Resource::Network => (format!("/networks/{id}"), "/Labels"),
         r => return Err(format!("no resolver for {}", r.as_str())),
     };
     let (status, body) = get(socket, &path).await.map_err(|e| e.to_string())?;
@@ -32,7 +34,8 @@ pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let name = v["Name"].as_str().ok_or("inspect has no Name")?;
     let labels: Option<HashMap<String, String>> =
-        serde_json::from_value(v["Config"]["Labels"].clone()).map_err(|e| e.to_string())?;
+        serde_json::from_value(v.pointer(labels).cloned().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
     Ok(vec![Target {
         name: name.to_string(),
         labels: labels.unwrap_or_default(),

@@ -473,3 +473,191 @@ rules:
     let out = proxy.docker(&["rm", &preprod]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+/// Volumes or networks created straight on the daemon, removed on drop.
+/// Also takes names the proxy should create, so they go away if the test fails.
+struct Removed(&'static str, Vec<String>);
+
+impl Removed {
+    fn create(kind: &'static str, names: &[String]) -> Removed {
+        for name in names {
+            let out = Command::new("docker")
+                .args([kind, "create", name])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "create {name}: {}", stderr(&out));
+        }
+        Removed(kind, names.to_vec())
+    }
+
+    fn exists(kind: &str, name: &str) -> bool {
+        Command::new("docker")
+            .args([kind, "inspect", name])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+}
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        for name in &self.1 {
+            let _ = Command::new("docker").args([self.0, "rm", name]).output();
+        }
+    }
+}
+
+#[test]
+fn volume_rm_and_create_follow_name_and_label_rules() {
+    let p = prefix();
+    let [deployment, scratch, prod] = [
+        format!("{p}-deployment-data"),
+        format!("{p}-scratch"),
+        format!("{p}-prod"),
+    ];
+    let _guard = Removed::create("volume", std::slice::from_ref(&deployment));
+    let _made = Removed("volume", vec![scratch.clone(), prod.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: volume, actions: [create, delete], name: "{p}-.*", effect: allow}}
+  - {{resource: volume, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: volume, actions: [create], labels: {{env: prod}}, effect: deny}}
+"#
+    ));
+
+    let out = proxy.docker(&["volume", "rm", &deployment]);
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(Removed::exists("volume", &deployment));
+
+    let out = proxy.docker(&["volume", "create", &scratch]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(Removed::exists("volume", &scratch));
+    let out = proxy.docker(&["volume", "rm", &scratch]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!Removed::exists("volume", &scratch));
+
+    // labels come from the create body
+    let out = proxy.docker(&["volume", "create", "--label", "env=prod", &prod]);
+    assert!(
+        stderr(&out).contains("denied by rule 3"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!Removed::exists("volume", &prod));
+
+    // the name comes from the create body too
+    let out = proxy.docker(&["volume", "create", &format!("other-{p}")]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows volume create"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Sends one raw HTTP request to the proxy and returns the whole response.
+fn raw_request(addr: &str, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        conn,
+        "{method} {path} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn create_body_keys_in_another_case_are_denied() {
+    let p = prefix();
+    let [ok, deployment] = [format!("{p}-ok"), format!("{p}-deployment-x")];
+    let _made = Removed("volume", vec![ok.clone(), deployment.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: volume, actions: [create], name: "{p}-.*", effect: allow}}
+  - {{resource: volume, actions: [create], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    // Docker reads `name` as `Name` and the last one wins.
+    let body = format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#);
+    let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains(r#"must be spelled \"Name\""#), "{resp}");
+    assert!(!Removed::exists("volume", &deployment));
+    assert!(!Removed::exists("volume", &ok));
+}
+
+#[test]
+fn network_create_rm_connect_and_disconnect_follow_rules() {
+    let p = prefix();
+    let [net, protected_net, app, protected_app] = [
+        format!("{p}-net"),
+        format!("{p}-deployment-net"),
+        format!("{p}-app"),
+        format!("{p}-deployment-app"),
+    ];
+    // declared first so it drops last, after the containers are gone
+    let _nets = Removed::create("network", std::slice::from_ref(&protected_net));
+    let _made = Removed("network", vec![net.clone()]);
+    let _containers = Containers::create(&[app.clone(), protected_app.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: network, actions: [create, delete, connect, disconnect], name: "{p}-.*", effect: allow}}
+  - {{resource: network, actions: [delete, connect, disconnect], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: container, actions: [connect, disconnect], name: "{p}-.*", effect: allow}}
+  - {{resource: container, actions: [connect], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let denied = |args: &[&str], rule: &str| {
+        let out = proxy.docker(args);
+        assert!(!out.status.success(), "{args:?} was allowed");
+        assert!(stderr(&out).contains(rule), "{args:?}: {}", stderr(&out));
+    };
+    let allowed = |args: &[&str]| {
+        let out = proxy.docker(args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+
+    allowed(&["network", "create", &net]);
+    denied(
+        &["network", "create", &format!("other-{p}")],
+        "no rule allows network create",
+    );
+
+    allowed(&["network", "connect", &net, &app]);
+    allowed(&["network", "disconnect", &net, &app]);
+    // protected container, allowed network
+    denied(
+        &["network", "connect", &net, &protected_app],
+        "denied by rule 4",
+    );
+
+    // protected network, allowed container
+    denied(
+        &["network", "connect", &protected_net, &app],
+        "denied by rule 2",
+    );
+    Command::new("docker")
+        .args(["network", "connect", &protected_net, &app])
+        .output()
+        .unwrap();
+    denied(
+        &["network", "disconnect", &protected_net, &app],
+        "denied by rule 2",
+    );
+    denied(&["network", "rm", &protected_net], "denied by rule 2");
+    assert!(Removed::exists("network", &protected_net));
+
+    allowed(&["network", "rm", &net]);
+    assert!(!Removed::exists("network", &net));
+}

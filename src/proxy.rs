@@ -1,8 +1,8 @@
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use http_body_util::{Either, Full};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
 use hyper::server::conn::http1;
@@ -12,12 +12,15 @@ use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
-use crate::classify::{Classified, classify};
+use crate::classify::{Classified, body_checks, classify};
 use crate::config::Config;
-use crate::policy::{Decision, decide};
+use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
 use crate::resolve::resolve;
 
 type Body = Either<Incoming, Full<Bytes>>;
+
+/// Create and connect bodies are small JSON documents.
+const MAX_BODY: usize = 1 << 20;
 
 pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathBuf>) {
     loop {
@@ -40,7 +43,21 @@ async fn handle(
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
     let path = req.uri().path().to_string();
-    let (checked, decision) = match classify(req.method(), &path) {
+    let classified = classify(req.method(), &path);
+    let (req, body) = match classified {
+        Classified::WithBody(_) => {
+            let (parts, b) = req.into_parts();
+            let bytes = Limited::new(b, MAX_BODY)
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|e| format!("cannot read request body: {e}"));
+            let full = Full::new(bytes.clone().unwrap_or_default());
+            (Request::from_parts(parts, Either::Right(full)), Some(bytes))
+        }
+        _ => (req.map(Either::Left), None),
+    };
+    let (checked, decision) = match classified {
         Classified::Open => (
             None,
             Decision {
@@ -58,19 +75,37 @@ async fn handle(
             },
         ),
         Classified::Checked(r) => {
-            let targets = match &r.target {
-                None => Ok(Vec::new()),
-                Some(id) => resolve(&socket, r.resource, id).await,
-            };
-            let d = match targets {
-                Ok(t) => decide(&r, &t, &config),
-                Err(e) => Decision {
-                    allow: false,
-                    rule: None,
-                    reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
-                },
-            };
+            let d = check(&r, None, &config, &socket).await;
             (Some(r), d)
+        }
+        Classified::WithBody(r) => {
+            match body
+                .expect("body read for WithBody")
+                .and_then(|b| body_checks(r.clone(), &b))
+            {
+                Err(e) => (
+                    Some(r),
+                    Decision {
+                        allow: false,
+                        rule: None,
+                        reason: format!("denied: {e}"),
+                    },
+                ),
+                Ok(checks) => {
+                    let mut first = None;
+                    let mut denied = None;
+                    for (r, given) in checks {
+                        let d = check(&r, given, &config, &socket).await;
+                        if !d.allow {
+                            denied = Some((r, d));
+                            break;
+                        }
+                        first.get_or_insert((r, d));
+                    }
+                    let (r, d) = denied.or(first).expect("at least one check");
+                    (Some(r), d)
+                }
+            }
         }
     };
     audit::log(req.method().as_str(), &path, checked.as_ref(), &decision);
@@ -86,8 +121,30 @@ async fn handle(
     })
 }
 
+/// Looks up the request's target on the daemon, unless `given`, then applies the rules.
+async fn check(
+    r: &PolicyRequest,
+    given: Option<Target>,
+    config: &Config,
+    socket: &Path,
+) -> Decision {
+    let targets = match (given, &r.target) {
+        (Some(t), _) => Ok(vec![t]),
+        (None, None) => Ok(Vec::new()),
+        (None, Some(id)) => resolve(socket, r.resource, id).await,
+    };
+    match targets {
+        Ok(t) => decide(r, &t, config),
+        Err(e) => Decision {
+            allow: false,
+            rule: None,
+            reason: format!("denied: cannot look up {}: {e}", r.resource.as_str()),
+        },
+    }
+}
+
 async fn forward(
-    req: Request<Incoming>,
+    req: Request<Body>,
     socket: &PathBuf,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;

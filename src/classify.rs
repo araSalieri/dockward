@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use hyper::Method;
+use serde_json::Value;
 
 use crate::config::Resource;
-use crate::policy::Request;
+use crate::policy::{Request, Target};
 
 #[derive(Debug)]
 pub enum Classified {
@@ -10,6 +13,8 @@ pub enum Classified {
     /// No known endpoint: always denied.
     Unknown,
     Checked(Request),
+    /// Needs the JSON body for more targets: see [`body_checks`].
+    WithBody(Request),
 }
 
 pub fn classify(method: &Method, path: &str) -> Classified {
@@ -21,18 +26,33 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         .trim_start_matches('/')
         .split('/')
         .collect();
-    let checked = |resource, action, target: Option<&str>| {
-        Classified::Checked(Request {
-            resource,
-            action,
-            target: target.map(String::from),
-        })
+    let request = |resource, action, target: Option<&str>| Request {
+        resource,
+        action,
+        target: target.map(String::from),
     };
+    let checked = |resource, action, target| Classified::Checked(request(resource, action, target));
+    let with_body =
+        |resource, action, target| Classified::WithBody(request(resource, action, target));
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
+        ("GET", ["volumes"]) => checked(Resource::Volume, "list", None),
+        ("POST", ["volumes", "create"]) => with_body(Resource::Volume, "create", None),
+        ("POST", ["volumes", "prune"]) => checked(Resource::Volume, "prune", None),
+        ("GET", ["volumes", id]) => checked(Resource::Volume, "inspect", Some(id)),
+        ("DELETE", ["volumes", id]) => checked(Resource::Volume, "delete", Some(id)),
+        ("GET", ["networks"]) => checked(Resource::Network, "list", None),
+        ("POST", ["networks", "create"]) => with_body(Resource::Network, "create", None),
+        ("POST", ["networks", "prune"]) => checked(Resource::Network, "prune", None),
+        ("GET", ["networks", id]) => checked(Resource::Network, "inspect", Some(id)),
+        ("DELETE", ["networks", id]) => checked(Resource::Network, "delete", Some(id)),
+        ("POST", ["networks", id, "connect"]) => with_body(Resource::Network, "connect", Some(id)),
+        ("POST", ["networks", id, "disconnect"]) => {
+            with_body(Resource::Network, "disconnect", Some(id))
+        }
         _ => Classified::Unknown,
     }
 }
@@ -52,5 +72,53 @@ fn strip_version(path: &str) -> &str {
     {
         Some((v, _)) if is_version(v) => &path[v.len() + 2..],
         _ => path,
+    }
+}
+
+/// The checks a [`Classified::WithBody`] request needs, given its body.
+/// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
+/// Create checks the `Name` and `Labels` in the body; network connect and disconnect also check `Container`.
+pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("bad request body: {e}"))?;
+    if r.action == "create" {
+        let name = match field(&v, "Name")? {
+            None => "",
+            Some(n) => n.as_str().ok_or("Name is not a string")?,
+        };
+        let labels: HashMap<String, String> = match field(&v, "Labels")? {
+            None | Some(Value::Null) => HashMap::new(),
+            Some(l) => serde_json::from_value(l.clone()).map_err(|e| format!("bad Labels: {e}"))?,
+        };
+        let target = Target {
+            name: name.to_string(),
+            labels,
+        };
+        let r = Request {
+            target: Some(target.name.clone()),
+            ..r
+        };
+        return Ok(vec![(r, Some(target))]);
+    }
+    let container = field(&v, "Container")?
+        .and_then(Value::as_str)
+        .ok_or("Container is missing or not a string")?;
+    let c = Request {
+        resource: Resource::Container,
+        action: r.action,
+        target: Some(container.to_string()),
+    };
+    Ok(vec![(r, None), (c, None)])
+}
+
+/// Docker decodes JSON keys case-insensitively, so `name` would also set `Name`.
+/// Only the exact spelling is accepted, so the proxy and the daemon read the same field.
+fn field<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    let obj = v.as_object().ok_or("request body is not a JSON object")?;
+    // Go folds Unicode too: the Kelvin sign lowercases to `k`, long s uppercases to `S`.
+    let folds =
+        |k: &str| k.to_lowercase() == key.to_lowercase() || k.to_uppercase() == key.to_uppercase();
+    match obj.keys().find(|k| *k != key && folds(k)) {
+        Some(k) => Err(format!("body field {k:?} must be spelled {key:?}")),
+        None => Ok(obj.get(key)),
     }
 }
