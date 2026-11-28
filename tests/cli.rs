@@ -1,0 +1,348 @@
+//! Runs the real docker CLI through the proxy against the real daemon.
+//! Other test runs share the daemon, so every resource a test creates carries a random prefix
+//! and is removed on drop, even when the test fails.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+fn prefix() -> String {
+    format!(
+        "dsp{:08x}",
+        RandomState::new().build_hasher().finish() as u32
+    )
+}
+
+struct Proxy {
+    child: Child,
+    addr: String,
+    logs: Receiver<String>,
+    config: PathBuf,
+}
+
+impl Proxy {
+    fn start(policy: &str) -> Proxy {
+        let config = std::env::temp_dir().join(format!("{}.yaml", prefix()));
+        std::fs::write(&config, policy).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
+            .env("PROXY_CONFIG", &config)
+            .env("PROXY_LISTEN", "127.0.0.1:0")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, logs) = channel();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let mut proxy = Proxy {
+            child,
+            addr: String::new(),
+            logs,
+            config,
+        };
+        let first = proxy.next_log();
+        proxy.addr = first["addr"]
+            .as_str()
+            .expect("first log line has the address")
+            .to_string();
+        proxy
+    }
+
+    fn next_log(&self) -> serde_json::Value {
+        let line = self
+            .logs
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a log line");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("log line is not JSON ({e}): {line}"))
+    }
+
+    /// Runs the docker CLI against the proxy.
+    fn docker(&self, args: &[&str]) -> Output {
+        Command::new("docker")
+            .args(args)
+            .env("DOCKER_HOST", format!("tcp://{}", self.addr))
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn version_works_with_no_rules() {
+    let proxy = Proxy::start("rules: []");
+    let out = proxy.docker(&["version", "--format", "{{.Server.Version}}"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+/// Containers created straight on the daemon, removed on drop.
+struct Containers(Vec<String>);
+
+impl Containers {
+    fn create(names: &[String]) -> Containers {
+        let mut guard = Containers(Vec::new());
+        for name in names {
+            guard.0.push(name.clone());
+            let out = Command::new("docker")
+                .args(["create", "--name", name, "busybox", "true"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "create {name}: {}", stderr(&out));
+        }
+        guard
+    }
+
+    fn exists(name: &str) -> bool {
+        Command::new("docker")
+            .args(["container", "inspect", name])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+}
+
+impl Drop for Containers {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+        }
+    }
+}
+
+#[test]
+fn rm_is_denied_by_name_rule_and_anchored() {
+    let p = prefix();
+    let policy = format!(
+        r#"
+rules:
+  - resource: container
+    actions: [delete]
+    name: "(my-)?{p}-.*"
+    effect: allow
+  - resource: container
+    actions: [delete]
+    name: "{p}-deployment-.*"
+    effect: deny
+"#
+    );
+    let [deployment, scratch, mine] = [
+        format!("{p}-deployment-x"),
+        format!("{p}-scratch-x"),
+        format!("my-{p}-deployment-x"),
+    ];
+    let _guard = Containers::create(&[deployment.clone(), scratch.clone(), mine.clone()]);
+    let proxy = Proxy::start(&policy);
+
+    let out = proxy.docker(&["rm", &deployment]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(Containers::exists(&deployment));
+
+    let out = proxy.docker(&["rm", &scratch]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!Containers::exists(&scratch));
+
+    // `{p}-deployment-.*` must match the whole name, so `my-{p}-deployment-x` is not caught
+    let out = proxy.docker(&["rm", &mine]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn ps_and_inspect_work_when_allowed() {
+    let p = prefix();
+    let name = format!("{p}-inspect-x");
+    let _guard = Containers::create(std::slice::from_ref(&name));
+    let proxy =
+        Proxy::start("rules: [{resource: container, actions: [list, inspect], effect: allow}]");
+
+    let out = proxy.docker(&[
+        "ps",
+        "-a",
+        "--filter",
+        &format!("name={name}"),
+        "--format",
+        "{{.Names}}",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), name);
+
+    let out = proxy.docker(&[
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        "{{.Name}}",
+        &name,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("/{name}")
+    );
+}
+
+#[test]
+fn ps_inspect_and_unknown_endpoints_get_403_without_a_rule() {
+    let p = prefix();
+    let name = format!("{p}-inspect-x");
+    let _guard = Containers::create(std::slice::from_ref(&name));
+    let proxy = Proxy::start("rules: []");
+
+    let out = proxy.docker(&["ps"]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows container list"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = proxy.docker(&["inspect", "--type", "container", &name]);
+    assert!(
+        stderr(&out).contains("denied: no rule allows container inspect"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = proxy.docker(&["volume", "ls"]);
+    assert!(
+        stderr(&out).contains("denied: endpoint not covered by any rule"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn bad_config_stops_the_proxy_with_a_clear_error() {
+    let cases = [
+        (
+            "rules: [{resource: container, actions: [delete], name: '(', effect: deny}]",
+            "rule 1: bad name regex",
+        ),
+        (
+            "rules: [{resource: spaceship, actions: [delete], effect: deny}]",
+            "unknown variant `spaceship`",
+        ),
+        (
+            "rules: [{resource: container, actions: [launch], effect: deny}]",
+            "rule 1: unknown action \"launch\"",
+        ),
+    ];
+    for (policy, expected) in cases {
+        let config = std::env::temp_dir().join(format!("{}.yaml", prefix()));
+        std::fs::write(&config, policy).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
+            .env("PROXY_CONFIG", &config)
+            .env("PROXY_LISTEN", "127.0.0.1:0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let exited = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().unwrap().is_some()
+        });
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(&config);
+        assert!(
+            exited && !out.status.success(),
+            "proxy kept running with {policy}"
+        );
+        assert!(
+            stderr(&out).contains(expected),
+            "{policy}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn each_request_logs_one_json_line() {
+    let p = prefix();
+    let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
+    let _guard = Containers::create(&[deployment.clone(), scratch.clone()]);
+    let proxy = Proxy::start(&format!(
+        "rules: [{{resource: container, actions: [delete], name: '{p}-scratch-.*', effect: allow}}]"
+    ));
+
+    proxy.docker(&["rm", &deployment]);
+    proxy.docker(&["rm", &scratch]);
+
+    let mut lines = Vec::new();
+    while let Ok(line) = proxy.logs.recv_timeout(Duration::from_millis(500)) {
+        lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+    }
+    let deletes: Vec<_> = lines.iter().filter(|l| l["method"] == "DELETE").collect();
+    assert_eq!(deletes.len(), 2, "{lines:#?}");
+    let (denied, allowed) = (deletes[0], deletes[1]);
+    assert_eq!(denied["level"], "warn");
+    assert_eq!(denied["result"], "deny");
+    assert_eq!(denied["resource"], "container");
+    assert_eq!(denied["action"], "delete");
+    assert_eq!(denied["target"], deployment.as_str());
+    assert_eq!(denied["rule"], serde_json::Value::Null);
+    assert!(
+        denied["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/containers/{deployment}"))
+    );
+    assert_eq!(allowed["level"], "info");
+    assert_eq!(allowed["result"], "allow");
+    assert_eq!(allowed["target"], scratch.as_str());
+    assert_eq!(allowed["rule"], 1);
+    // the CLI's _ping calls are logged too, one line each
+    assert!(
+        lines
+            .iter()
+            .all(|l| l["method"].is_string() && l["result"].is_string()),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn percent_encoded_names_do_not_bypass_rules() {
+    use std::io::{Read, Write};
+    let p = prefix();
+    let deployment = format!("{p}-deployment-x");
+    let _guard = Containers::create(std::slice::from_ref(&deployment));
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [delete], effect: allow}}
+  - {{resource: container, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+    let encoded = deployment.replace('-', "%2D");
+    write!(
+        conn,
+        "DELETE /containers/{encoded} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(Containers::exists(&deployment));
+}

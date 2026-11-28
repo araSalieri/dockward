@@ -23,19 +23,28 @@ pub fn decide(req: &Request, targets: &[String], config: &Config) -> Decision {
     let names: Vec<Option<&str>> = if targets.is_empty() {
         vec![None]
     } else {
-        targets.iter().map(|t| Some(t.strip_prefix('/').unwrap_or(t))).collect()
+        targets
+            .iter()
+            .map(|t| Some(t.strip_prefix('/').unwrap_or(t)))
+            .collect()
     };
     let first = |effect: Effect, name: Option<&str>| {
         config.rules.iter().enumerate().find(|(_, r)| {
             r.effect == effect
                 && r.resource == req.resource
                 && r.actions.iter().any(|a| a == req.action)
-                && r.name.as_ref().is_none_or(|re| name.is_some_and(|n| re.is_match(n)))
+                && r.name
+                    .as_ref()
+                    .is_none_or(|re| name.is_some_and(|n| re.is_match(n)))
         })
     };
     for &name in &names {
         if let Some((i, r)) = first(Effect::Deny, name) {
-            return Decision { allow: false, rule: Some(i + 1), reason: format!("denied by {}", r.text) };
+            return Decision {
+                allow: false,
+                rule: Some(i + 1),
+                reason: format!("denied by {}", r.text),
+            };
         }
     }
     let mut allowed_by = None;
@@ -56,7 +65,11 @@ pub fn decide(req: &Request, targets: &[String], config: &Config) -> Decision {
             }
         }
     }
-    Decision { allow: true, rule: allowed_by, reason: "allowed".into() }
+    Decision {
+        allow: true,
+        rule: allowed_by,
+        reason: "allowed".into(),
+    }
 }
 
 #[cfg(test)]
@@ -77,15 +90,27 @@ rules:
 
     fn check(policy: &str, action: &'static str, target: Option<&str>) -> Decision {
         let config = parse(policy).unwrap();
-        let req = Request { resource: Resource::Container, action, target: target.map(String::from) };
+        let req = Request {
+            resource: Resource::Container,
+            action,
+            target: target.map(String::from),
+        };
         let targets: Vec<String> = target.into_iter().map(String::from).collect();
         decide(&req, &targets, &config)
     }
 
+    /// (policy, action, target, allowed, deciding rule)
+    type Case = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        bool,
+        Option<usize>,
+    );
+
     #[test]
     fn table() {
-        // (policy, action, target, allowed, deciding rule)
-        let cases: &[(&str, &str, Option<&str>, bool, Option<usize>)] = &[
+        let cases: &[Case] = &[
             // deny beats allow, whatever the rule order
             (POLICY, "delete", Some("deployment-x"), false, Some(2)),
             // anchored: the regex must match the whole name
@@ -110,13 +135,21 @@ rules:
         ];
         for &(policy, action, target, allow, rule) in cases {
             let d = check(policy, action, target);
-            assert_eq!((d.allow, d.rule), (allow, rule), "{action} {target:?}: {}", d.reason);
+            assert_eq!(
+                (d.allow, d.rule),
+                (allow, rule),
+                "{action} {target:?}: {}",
+                d.reason
+            );
         }
     }
 
     #[test]
     fn deny_reason_names_the_rule() {
         let d = check(POLICY, "delete", Some("deployment-x"));
-        assert_eq!(d.reason, "denied by rule 2 (deny container [delete] name=deployment-.*)");
+        assert_eq!(
+            d.reason,
+            "denied by rule 2 (deny container [delete] name=deployment-.*)"
+        );
     }
 }

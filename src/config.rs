@@ -3,9 +3,35 @@ use serde::Deserialize;
 
 /// Every action a rule may name. The classifier only emits actions from this list.
 pub const ACTIONS: &[&str] = &[
-    "list", "inspect", "create", "start", "stop", "restart", "kill", "pause", "unpause", "delete",
-    "rename", "update", "exec", "attach", "logs", "stats", "top", "archive-read", "archive-write",
-    "commit", "pull", "push", "tag", "build", "prune", "connect", "disconnect", "info", "events",
+    "list",
+    "inspect",
+    "create",
+    "start",
+    "stop",
+    "restart",
+    "kill",
+    "pause",
+    "unpause",
+    "delete",
+    "rename",
+    "update",
+    "exec",
+    "attach",
+    "logs",
+    "stats",
+    "top",
+    "archive-read",
+    "archive-write",
+    "commit",
+    "pull",
+    "push",
+    "tag",
+    "build",
+    "prune",
+    "connect",
+    "disconnect",
+    "info",
+    "events",
     "df",
 ];
 
@@ -90,11 +116,17 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
     let name = r
         .name
         .as_deref()
-        .map(|p| Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("rule {n}: bad name regex: {e}")))
+        .map(|p| {
+            Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("rule {n}: bad name regex: {e}"))
+        })
         .transpose()?;
     let mut text = format!(
         "rule {n} ({} {} [{}]",
-        if r.effect == Effect::Allow { "allow" } else { "deny" },
+        if r.effect == Effect::Allow {
+            "allow"
+        } else {
+            "deny"
+        },
         r.resource.as_str(),
         r.actions.join(", ")
     );
@@ -102,5 +134,11 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
         text += &format!(" name={p}");
     }
     text += ")";
-    Ok(Rule { resource: r.resource, actions: r.actions, name, effect: r.effect, text })
+    Ok(Rule {
+        resource: r.resource,
+        actions: r.actions,
+        name,
+        effect: r.effect,
+        text,
+    })
 }
