@@ -463,6 +463,27 @@ rules:
     );
 }
 
+#[test]
+fn logs_follow_streams_until_interrupted() {
+    let p = prefix();
+    let name = format!("{p}-logs-x");
+    let _guard = run_containers(
+        std::slice::from_ref(&name),
+        &["sh", "-c", "while true; do echo tick; sleep 0.2; done"],
+    );
+    let proxy =
+        Proxy::start("rules: [{resource: container, actions: [inspect, logs], effect: allow}]");
+    let out = Command::new("timeout")
+        .args(["-s", "INT", "3", "docker", "logs", "-f", &name])
+        .env("DOCKER_HOST", format!("tcp://{}", proxy.addr))
+        .output()
+        .unwrap();
+    // 124: still streaming when interrupted; ~15 ticks arrive in 3s only if the body is not buffered
+    assert_eq!(out.status.code(), Some(124), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.matches("tick").count() >= 10, "{stdout}");
+}
+
 fn container_id(name: &str) -> String {
     let out = Command::new("docker")
         .args(["inspect", "--format", "{{.Id}}", name])

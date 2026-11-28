@@ -42,6 +42,7 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("POST", ["containers", id, "attach" | "resize"]) => {
             checked(Resource::Container, "attach", Some(id))
         }
+        ("GET", ["containers", id, "logs"]) => checked(Resource::Container, "logs", Some(id)),
         _ => Classified::Unknown,
     }
 }
