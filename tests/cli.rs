@@ -283,6 +283,7 @@ fn bad_policy_stops_the_proxy_with_a_clear_error() {
     let cases = [
         (None, "PROXY_POLICY"),
         (Some(""), "PROXY_POLICY"),
+        (Some("# only a comment"), "invalid policy"),
         (
             Some("rules: [{resource: container, actions: [delete], name: '(', effect: deny}]"),
             "rule 1: bad name regex",

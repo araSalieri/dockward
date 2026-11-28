@@ -108,7 +108,6 @@ pub struct BindPath {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
-    #[serde(default)]
     rules: Vec<RawRule>,
     #[serde(default)]
     bind_paths: Vec<RawBindPath>,
