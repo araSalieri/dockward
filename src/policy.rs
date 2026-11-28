@@ -294,6 +294,7 @@ rules:
             (Container, "exec", Some("scratch"), true),
             (Container, "inspect", Some("deployment-api"), true),
             (Container, "logs", Some("deployment-api"), true),
+            (Container, "wait", Some("deployment-api"), true),
             (Container, "delete", Some("deployment-api"), false),
             (Container, "create", Some("deployment-api"), false),
             (Container, "exec", Some("deployment-api"), false),
