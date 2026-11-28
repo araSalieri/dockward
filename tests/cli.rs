@@ -811,7 +811,7 @@ rules:
     for (body, reason) in [
         (
             format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#),
-            "repeated key",
+            "duplicate key",
         ),
         (format!(r#"{{"name": "{deployment}"}}"#), "must be spelled"),
     ] {
@@ -1032,7 +1032,7 @@ rules:
     let body = format!(r#"{{"Name": "{name}", "Labels": {{"env": "prod"}}, "Labels": {{}}}}"#);
     let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-    assert!(resp.contains("repeated"), "{resp}");
+    assert!(resp.contains("duplicate key"), "{resp}");
     assert!(!Removed::exists("volume", &name));
 }
 
@@ -1313,15 +1313,15 @@ rules:
         // and lets a repeated key win or merge, at any level
         (
             r#"{"Image":"busybox","Labels":{},"Labels":{"env":"prod"}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         (
             r#"{"Image":"busybox","LABELS":{},"labels":{"env":"prod"}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         (
             r#"{"Image":"busybox","HostConfig":{"Privileged":false,"privileged":true}}"#,
-            "repeated key",
+            "duplicate key",
         ),
         ("not json", "bad request body"),
     ];
