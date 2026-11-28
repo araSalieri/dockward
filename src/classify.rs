@@ -62,6 +62,7 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
     match (method.as_str(), segs.as_slice()) {
         ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Classified::Open,
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
+        ("POST", ["containers", "prune"]) => checked(Resource::Container, "prune", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
         // The name is in the query, the labels in the body.

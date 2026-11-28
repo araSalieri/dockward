@@ -993,7 +993,8 @@ fn swarm_services_plugins_and_secrets_are_always_denied() {
 fn prune_is_its_own_action() {
     let proxy = proxy_without_daemon("rules: []");
     for (args, what) in [
-        (&["volume", "prune", "-f"][..], "volume prune"),
+        (&["container", "prune", "-f"][..], "container prune"),
+        (&["volume", "prune", "-f"], "volume prune"),
         (&["network", "prune", "-f"], "network prune"),
     ] {
         let out = proxy.docker(args);
@@ -1006,11 +1007,12 @@ fn prune_is_its_own_action() {
     let proxy = proxy_without_daemon(
         r#"
 rules:
+  - {resource: container, actions: [prune], effect: allow}
   - {resource: volume, actions: [prune], effect: allow}
   - {resource: network, actions: [prune], effect: allow}
 "#,
     );
-    for path in ["/volumes/prune", "/networks/prune"] {
+    for path in ["/containers/prune", "/volumes/prune", "/networks/prune"] {
         let resp = raw_request(&proxy.addr, "POST", path, "");
         assert!(resp.starts_with("HTTP/1.1 502"), "{path}: {resp}");
     }
