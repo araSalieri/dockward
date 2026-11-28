@@ -9,6 +9,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
@@ -32,6 +34,7 @@ pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathB
             let svc = service_fn(move |req| handle(req, config.clone(), socket.clone()));
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
@@ -42,9 +45,10 @@ async fn handle(
     config: Arc<Config>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
+    let req = req.map(Either::Left);
     let path = req.uri().path().to_string();
     let classified = classify(req.method(), &path);
-    let (req, body) = match classified {
+    let (mut req, body) = match classified {
         Classified::WithBody(_) => {
             let (parts, b) = req.into_parts();
             let bytes = Limited::new(b, MAX_BODY)
@@ -55,7 +59,7 @@ async fn handle(
             let full = Full::new(bytes.clone().unwrap_or_default());
             (Request::from_parts(parts, Either::Right(full)), Some(bytes))
         }
-        _ => (req.map(Either::Left), None),
+        _ => (req, None),
     };
     let (checked, decision) = match classified {
         Classified::Open => (
@@ -83,7 +87,17 @@ async fn handle(
             },
         ),
         Classified::Checked(r) => {
-            let d = check(&r, None, &config, &socket).await;
+            let mut d = check(&r, None, &config, &socket).await;
+            if d.allow
+                && r.action == "exec"
+                && let Err(reason) = guard_exec(&mut req).await
+            {
+                d = Decision {
+                    allow: false,
+                    rule: None,
+                    reason: format!("denied: {reason}"),
+                };
+            }
             (Some(r), d)
         }
         Classified::WithBody(r) => {
@@ -120,8 +134,21 @@ async fn handle(
     if !decision.allow {
         return Ok(message(StatusCode::FORBIDDEN, &decision.reason));
     }
+    let client_upgrade = hyper::upgrade::on(&mut req);
     Ok(match forward(req, &socket).await {
-        Ok(resp) => resp.map(Either::Left),
+        Ok(mut resp) => {
+            // attach and exec hijack the connection: once both sides switch, pipe raw bytes both ways
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let daemon_upgrade = hyper::upgrade::on(&mut resp);
+                tokio::spawn(async move {
+                    if let (Ok(c), Ok(d)) = (client_upgrade.await, daemon_upgrade.await) {
+                        let _ =
+                            copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(d)).await;
+                    }
+                });
+            }
+            resp.map(Either::Left)
+        }
         Err(e) => message(
             StatusCode::BAD_GATEWAY,
             &format!("proxy: docker socket: {e}"),
@@ -151,13 +178,34 @@ async fn check(
     }
 }
 
+/// Buffers the exec create body and rejects `Privileged`, whatever the rules say.
+async fn guard_exec(req: &mut Request<Body>) -> Result<(), String> {
+    let body = std::mem::replace(req.body_mut(), Either::Right(Full::default()));
+    let bytes = Limited::new(body, 1 << 20)
+        .collect()
+        .await
+        .map_err(|e| format!("cannot read exec body: {e}"))?
+        .to_bytes();
+    *req.body_mut() = Either::Right(Full::new(bytes.clone()));
+    let fields: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("cannot parse exec body: {e}"))?;
+    // The daemon matches keys case-insensitively and the last duplicate wins, so any non-false match is rejected.
+    let privileged = fields.iter().any(|(k, v)| {
+        k.to_lowercase() == "privileged" && !matches!(v, Value::Bool(false) | Value::Null)
+    });
+    if privileged {
+        return Err("privileged exec is never allowed".into());
+    }
+    Ok(())
+}
+
 async fn forward(
     req: Request<Body>,
     socket: &PathBuf,
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
+    tokio::spawn(conn.with_upgrades());
     Ok(sender.send_request(req).await?)
 }
 
