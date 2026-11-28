@@ -108,7 +108,9 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::{Classified, classify};
     use crate::config::parse;
+    use hyper::Method;
 
     const POLICY: &str = r#"
 rules:
@@ -335,6 +337,53 @@ rules:
                 "{resource:?} {action} {target:?}"
             );
         }
+    }
+
+    #[test]
+    fn multi_target_requests_need_every_target_allowed() {
+        let config = parse(
+            r#"
+rules:
+  - {resource: image, actions: [inspect, create], effect: allow}
+  - {resource: image, actions: [inspect, create], name: "deployment-.*", effect: deny}
+  - {resource: container, actions: [rename, create, archive-read], effect: allow}
+  - {resource: container, actions: [rename, create, archive-read], name: "deployment-.*", effect: deny}
+"#,
+        )
+        .unwrap();
+
+        // an image with several tags: any denied tag denies
+        let inspect = Request {
+            resource: Resource::Image,
+            action: "inspect",
+            target: Some("sha256:abc".into()),
+        };
+        let tags = |names: &[&str]| names.iter().copied().map(Target::named).collect::<Vec<_>>();
+        let d = decide(
+            &inspect,
+            &tags(&["app:latest", "deployment-app:v2"]),
+            &config,
+        );
+        assert_eq!((d.allow, d.rule), (false, Some(2)), "{}", d.reason);
+        let d = decide(&inspect, &tags(&["app:latest", "other:1"]), &config);
+        assert!(d.allow, "{}", d.reason);
+
+        // rename and commit: every check the classifier makes must allow
+        let allowed = |path: &str, query: &str| {
+            let Classified::All(checks) = classify(&Method::POST, path, Some(query)) else {
+                panic!("{path}?{query} is not a multi-check request");
+            };
+            checks.into_iter().all(|(r, t)| {
+                let t = t.unwrap_or_else(|| Target::named(r.target.clone().unwrap()));
+                decide(&r, &[t], &config).allow
+            })
+        };
+        assert!(allowed("/containers/app/rename", "name=new"));
+        assert!(!allowed("/containers/deployment-x/rename", "name=new"));
+        assert!(!allowed("/containers/app/rename", "name=deployment-y"));
+        assert!(allowed("/commit", "container=app&repo=img&tag=1"));
+        assert!(!allowed("/commit", "container=deployment-x&repo=img"));
+        assert!(!allowed("/commit", "container=app&repo=deployment-img"));
     }
 
     #[test]
