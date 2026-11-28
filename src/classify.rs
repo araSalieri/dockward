@@ -157,14 +157,12 @@ pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Classified 
                 None => Classified::Unknown,
             }
         }
-        // Commit copies the container's filesystem like export, so it needs `archive-read` too.
+        // Commit copies the container's filesystem like export, so it needs `archive-read`.
         ("POST", ["commit"]) if !get("container").is_empty() => {
-            let container = Some(get("container"));
             match tagged(get("repo"), get("tag")) {
                 Some(new) => Classified::All(vec![
-                    (request(Resource::Container, "commit", container), None),
                     (
-                        request(Resource::Container, "archive-read", container),
+                        request(Resource::Container, "archive-read", Some(get("container"))),
                         None,
                     ),
                     as_written(

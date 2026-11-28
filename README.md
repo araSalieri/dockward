@@ -91,9 +91,8 @@ A rule's `actions` list takes verbs and aliases. A config with an unknown action
 | `stats` | `docker stats` |
 | `top` | `docker top` |
 | `wait` | `docker wait`, and every `docker run` (it waits for the exit code) |
-| `archive-read` | `docker cp` out of a container |
+| `archive-read` | `docker cp` out of a container, `docker export`, and the source container of `docker commit` |
 | `archive-write` | `docker cp` into a container |
-| `commit` | `docker commit` on the source container |
 | `pull`, `push`, `tag`, `build` | the matching image commands |
 | `prune` | `docker container prune`, `docker image prune` and so on |
 | `connect`, `disconnect` | `docker network connect` and `disconnect` |
@@ -103,7 +102,7 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 
 - A request on an existing image (inspect, push, the source of `docker tag`) is checked against every tag of that image, and any deny wins. `docker rmi` by ID or digest checks every tag too, but `docker rmi app:latest` only removes that tag, so only that tag is checked.
 - New names are checked as written: the pulled name, each `-t` of `docker build`, the new name in `docker tag` (with `tag`), and the new image in `docker commit` (with `create`).
-- `docker commit c img` needs `commit` and `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
+- `docker commit c img` needs `archive-read` on `c`, since it copies the filesystem like `docker export`, and `create` on `img`.
 - `docker build --network host` is always denied. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
 - `docker pull -a` and `docker push -a` are denied: pull or push one tag at a time.
 
@@ -114,7 +113,7 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 | Alias | Expands to |
 | --- | --- |
 | `read` | `list`, `inspect`, `logs`, `stats`, `top`, `archive-read`, `info`, `events`, `df`, `wait` |
-| `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
+| `write` | `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `rename`, `update`, `archive-write`, `pull`, `push`, `tag`, `build`, `connect`, `disconnect` |
 | `delete` | `delete` |
 
 `exec`, `attach` and `prune` are in no alias, so they must be named in a rule. `exec` and `attach` give a shell or the main process's input. `prune` removes resources without naming them, so name and label rules can't protect anything from it. Note that `docker run` without `-d` attaches to the container, so it needs `attach` as well as `create`, `start` and `wait`.

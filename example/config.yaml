@@ -3,10 +3,10 @@
 rules:
   # Container prune is left out on purpose: it has no target, so it could remove stopped deployment containers.
   - resource: container
-    actions: [list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, commit, wait]
+    actions: [list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, wait]
     effect: allow
   - resource: container
-    actions: [create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, archive-read, archive-write, commit]
+    actions: [create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, archive-read, archive-write]
     name: deployment-.*
     effect: deny
   - resource: image

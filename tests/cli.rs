@@ -953,7 +953,7 @@ fn proxy_without_daemon(policy: &str) -> Proxy {
     Proxy::start_with(policy, &[("DOCKER_SOCKET", socket.as_os_str())])
 }
 
-const ALL_ACTIONS: &str = "[list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, commit, pull, push, tag, build, prune, connect, disconnect, info, events, df]";
+const ALL_ACTIONS: &str = "[list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, pull, push, tag, build, prune, connect, disconnect, info, events, df]";
 
 #[test]
 fn swarm_services_plugins_and_secrets_are_always_denied() {
@@ -1582,7 +1582,7 @@ fn commit_needs_the_source_container_and_the_new_image_name() {
     let proxy = Proxy::start(&format!(
         r#"
 rules:
-  - {{resource: container, actions: [commit, archive-read], effect: allow}}
+  - {{resource: container, actions: [archive-read], effect: allow}}
   - {{resource: container, actions: [read], name: "{p}-deployment-.*", effect: deny}}
   - {{resource: image, actions: [create], name: "{p}-.*", effect: allow}}
   - {{resource: image, actions: [create], name: "{p}-deployment-.*", effect: deny}}
@@ -1776,19 +1776,21 @@ fn binds_need_the_bind_path_allowlist() {
             ],
             "HostConfig.Mounts",
         ),
-        (["-v", &format!("{dir}/sub:/h")], "is only allowed read-only"),
-        (["-v", &format!("{dir}/sub:/h:rw")], "is only allowed read-only"),
+        (
+            ["-v", &format!("{dir}/sub:/h")],
+            "is only allowed read-only",
+        ),
+        (
+            ["-v", &format!("{dir}/sub:/h:rw")],
+            "is only allowed read-only",
+        ),
         (
             ["--mount", &format!("type=bind,src={dir}/sub,dst=/h")],
             "is only allowed read-only",
         ),
     ] {
         let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
-        assert!(
-            stderr(&out).contains(reason),
-            "{flags:?}: {}",
-            stderr(&out)
-        );
+        assert!(stderr(&out).contains(reason), "{flags:?}: {}", stderr(&out));
     }
     // a path with `rw: true` may be bound read-write
     for flags in [

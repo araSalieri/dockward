@@ -242,7 +242,6 @@ rules:
                     "rename",
                     "update",
                     "archive-write",
-                    "commit",
                     "pull",
                     "push",
                     "tag",

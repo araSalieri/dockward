@@ -74,7 +74,9 @@ pub fn create(v: &Value, bind_paths: &[BindPath]) -> Result<(), String> {
         // `src:dst[:opts]`. A source with a `/` is a host path, volume names can't have one.
         let mut parts = b.split(':');
         let src = parts.next().unwrap_or("");
-        let ro = parts.nth(1).is_some_and(|o| o.split(',').any(|o| o == "ro"));
+        let ro = parts
+            .nth(1)
+            .is_some_and(|o| o.split(',').any(|o| o == "ro"));
         if src.contains('/') {
             bind(src, ro, "Binds")?;
         }
