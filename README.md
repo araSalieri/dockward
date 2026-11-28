@@ -106,6 +106,8 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 - `docker build --network` is always denied unless it is `default`, `bridge` or `none`. Builds need the legacy builder (`DOCKER_BUILDKIT=0`), because BuildKit uses the session endpoint, which is always denied.
 - `docker pull -a` and `docker push -a` are denied: pull or push one tag at a time.
 
+`docker network create` only allows the `bridge` driver (the default). Others such as `macvlan` and `ipvlan` put containers on the host's network.
+
 `docker rename old new` needs `rename` allowed on `old` and `create` allowed on `new`, so a protected container can't be renamed and then deleted, and nothing can be renamed to a protected name.
 
 ### Aliases

@@ -906,6 +906,27 @@ rules:
 }
 
 #[test]
+fn network_create_only_uses_the_bridge_driver() {
+    let proxy =
+        proxy_without_daemon("rules: [{resource: network, actions: [create], effect: allow}]");
+    // macvlan and ipvlan put containers on the host's LAN
+    for driver in ["macvlan", "ipvlan", "host", "Bridge"] {
+        let body = format!(r#"{{"Name":"x","Driver":"{driver}"}}"#);
+        let resp = raw_request(&proxy.addr, "POST", "/networks/create", &body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{driver}: {resp}");
+        assert!(resp.contains("Driver"), "{driver}: {resp}");
+    }
+    for body in [
+        r#"{"Name":"x"}"#,
+        r#"{"Name":"x","Driver":""}"#,
+        r#"{"Name":"x","Driver":"bridge"}"#,
+    ] {
+        let resp = raw_request(&proxy.addr, "POST", "/networks/create", body);
+        assert!(resp.starts_with("HTTP/1.1 502"), "{body}: {resp}");
+    }
+}
+
+#[test]
 fn info_events_and_df_follow_system_rules() {
     let proxy = Proxy::start("rules: [{resource: system, actions: [df], effect: allow}]");
     for (args, action) in [

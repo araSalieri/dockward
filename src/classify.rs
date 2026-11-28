@@ -344,6 +344,11 @@ pub fn body_checks(
         if r.resource == Resource::Volume && has_opts(field(&v, "DriverOpts")?) {
             return Err("volume DriverOpts are always denied".into());
         }
+        // macvlan, ipvlan and other drivers can reach the host's network
+        let driver = field(&v, "Driver")?.and_then(Value::as_str).unwrap_or("");
+        if r.resource == Resource::Network && !["", "bridge"].contains(&driver) {
+            return Err(format!("network Driver {driver} is never allowed"));
+        }
         let name = match field(&v, "Name")? {
             _ if r.resource == Resource::Container => r.target.as_deref().unwrap_or(""),
             None => "",
