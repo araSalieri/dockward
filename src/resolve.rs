@@ -13,7 +13,8 @@ use crate::config::Resource;
 use crate::policy::{Request as PolicyRequest, Target};
 
 /// Turns the identifier in a request (name, full ID or ID prefix) into the names and labels rules check,
-/// by calling inspect on the daemon. A 404 falls back to the identifier as written.
+/// by calling inspect on the daemon. A 404 falls back to the identifier as written (in its
+/// [`image_ref`] form for images).
 /// Any other failure is an error, and the caller denies the request.
 pub async fn resolve(socket: &Path, r: &PolicyRequest, id: &str) -> Result<Vec<Target>, String> {
     let resource = r.resource;
@@ -26,8 +27,12 @@ pub async fn resolve(socket: &Path, r: &PolicyRequest, id: &str) -> Result<Vec<T
     };
     let (status, body) = get(socket, &path).await.map_err(|e| e.to_string())?;
     if status == StatusCode::NOT_FOUND {
+        let name = match resource {
+            Resource::Image => image_ref(id),
+            _ => id.to_string(),
+        };
         return Ok(vec![Target {
-            name: id.to_string(),
+            name,
             labels: Default::default(),
         }]);
     }

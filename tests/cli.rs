@@ -624,6 +624,18 @@ fn rm_of_a_missing_container_gets_dockers_404() {
 }
 
 #[test]
+fn rmi_of_a_missing_image_gets_dockers_404() {
+    let p = prefix();
+    let proxy = Proxy::start(&format!(
+        "rules: [{{resource: image, actions: [delete], name: '{p}-app:.*', effect: allow}}]"
+    ));
+    // checked as `{p}-app:latest`, the way the daemon reads it
+    let out = proxy.docker(&["rmi", &format!("{p}-app")]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("No such image"), "{}", stderr(&out));
+}
+
+#[test]
 fn a_failed_lookup_other_than_404_is_denied() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;

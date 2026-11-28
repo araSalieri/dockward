@@ -41,7 +41,7 @@ rules:
 - A request that no rule allows is denied. A matching deny beats any allow.
 - `name` is matched against the whole name, so `deployment-.*` doesn't match `my-deployment-x`. The leading `/` Docker adds to container names is ignored. A rule without `name` matches any name.
 - Label keys match exactly, values are whole-match regexes like `name`.
-- IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written, so you get Docker's normal 404.
+- IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written (with `:latest` added for an image without a tag), so you get Docker's normal 404.
 - A rule with `name` or `labels` never matches requests without a target, such as list.
 - `docker cp` out of a container and `docker export` need `archive-read`. `docker cp` into a container needs `archive-write` and also `archive-read`, because the CLI first checks the destination path.
 - `docker exec --privileged` is always denied. Exec start, resize and inspect by exec ID need no rule, because the exec was checked when it was created.
