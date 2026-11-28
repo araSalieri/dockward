@@ -43,6 +43,9 @@ rules:
 - Label keys match exactly, values are whole-match regexes like `name`.
 - IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written, so you get Docker's normal 404.
 - A rule with `name` or `labels` never matches requests without a target, such as list.
+- Prune has no target, so name and label rules don't protect anything from it: allowing volume or network prune removes every unused one, protected names included.
+- Network connect and disconnect are checked on the network and on the container, with the same action. Volume and network create are checked against the name and labels in the request body.
+- Swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc are always denied, whatever the rules say. So are volume create with `DriverOpts` and paths with `//`, `/./` or `/../`.
 - `_ping` and `version` are always allowed. Endpoints the proxy doesn't map to an action yet are denied.
 
 Actions: `list`, `inspect`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `delete`, `rename`, `update`, `exec`, `attach`, `logs`, `stats`, `top`, `archive-read`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `prune`, `connect`, `disconnect`, `info`, `events`, `df`.
