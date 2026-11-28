@@ -9,6 +9,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::audit;
@@ -29,13 +30,14 @@ pub async fn serve(listener: TcpListener, config: Arc<Config>, socket: Arc<PathB
             let svc = service_fn(move |req| handle(req, config.clone(), socket.clone()));
             let _ = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades()
                 .await;
         });
     }
 }
 
 async fn handle(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     config: Arc<Config>,
     socket: Arc<PathBuf>,
 ) -> Result<Response<Body>, Infallible> {
@@ -77,8 +79,21 @@ async fn handle(
     if !decision.allow {
         return Ok(message(StatusCode::FORBIDDEN, &decision.reason));
     }
+    let client_upgrade = hyper::upgrade::on(&mut req);
     Ok(match forward(req, &socket).await {
-        Ok(resp) => resp.map(Either::Left),
+        Ok(mut resp) => {
+            // attach and exec hijack the connection: once both sides switch, pipe raw bytes both ways
+            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let daemon_upgrade = hyper::upgrade::on(&mut resp);
+                tokio::spawn(async move {
+                    if let (Ok(c), Ok(d)) = (client_upgrade.await, daemon_upgrade.await) {
+                        let _ =
+                            copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(d)).await;
+                    }
+                });
+            }
+            resp.map(Either::Left)
+        }
         Err(e) => message(
             StatusCode::BAD_GATEWAY,
             &format!("proxy: docker socket: {e}"),
@@ -92,7 +107,7 @@ async fn forward(
 ) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
+    tokio::spawn(conn.with_upgrades());
     Ok(sender.send_request(req).await?)
 }
 

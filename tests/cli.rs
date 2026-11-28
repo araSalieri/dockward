@@ -356,6 +356,73 @@ rules:
     assert!(Containers::exists(&deployment));
 }
 
+/// Runs `busybox sleep` containers straight on the daemon, removed on drop.
+fn run_containers(names: &[String]) -> Containers {
+    let mut guard = Containers(Vec::new());
+    for name in names {
+        guard.0.push(name.clone());
+        let out = Command::new("docker")
+            .args(["run", "-d", "--name", name, "busybox", "sleep", "600"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "run {name}: {}", stderr(&out));
+    }
+    guard
+}
+
+#[test]
+fn exec_is_denied_by_name_rule() {
+    let p = prefix();
+    let deployment = format!("{p}-deployment-x");
+    let _guard = run_containers(std::slice::from_ref(&deployment));
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [inspect, exec], effect: allow}}
+  - {{resource: container, actions: [exec], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let out = proxy.docker(&["exec", &deployment, "sh"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("denied by rule 2"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn interactive_exec_works_on_an_allowed_container() {
+    use std::io::Write;
+    let p = prefix();
+    let allowed = format!("{p}-allowed-x");
+    let _guard = run_containers(std::slice::from_ref(&allowed));
+    let proxy =
+        Proxy::start("rules: [{resource: container, actions: [inspect, exec], effect: allow}]");
+    // No TTY in tests, so drive the shell over piped stdin.
+    let mut child = Command::new("timeout")
+        .args(["30", "docker", "exec", "-i", &allowed, "sh"])
+        .env("DOCKER_HOST", format!("tcp://{}", proxy.addr))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo hello from $(hostname)\nexit 3\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("hello from "),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 fn container_id(name: &str) -> String {
     let out = Command::new("docker")
         .args(["inspect", "--format", "{{.Id}}", name])

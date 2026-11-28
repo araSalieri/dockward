@@ -33,6 +33,11 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
+        // Exec follow-ups by exec ID: the exec was checked when it was created.
+        ("POST", ["exec", _, "start" | "resize"]) | ("GET", ["exec", _, "json"]) => {
+            Classified::Open
+        }
+        ("POST", ["containers", id, "exec"]) => checked(Resource::Container, "exec", Some(id)),
         _ => Classified::Unknown,
     }
 }
