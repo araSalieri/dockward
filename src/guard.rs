@@ -7,29 +7,36 @@ use serde_json::{Map, Value};
 
 /// Rejects an exec create body that asks for `Privileged`, whatever the rules say.
 pub fn exec(body: &[u8]) -> Result<(), String> {
-    let Value::Object(fields) = parse(body)? else {
-        return Err("exec body is not a JSON object".into());
-    };
-    let privileged = fields
-        .iter()
-        .any(|(k, v)| fold(k) == "privileged" && !matches!(v, Value::Bool(false) | Value::Null));
-    if privileged {
+    let v = parse(body)?;
+    if field(&v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
         return Err("privileged exec is never allowed".into());
     }
     Ok(())
 }
 
-/// Parses JSON the way the guard needs: the daemon matches keys case-insensitively and takes the
-/// last duplicate, so a body with keys that collide after case folding, at any level, is refused.
+/// Parses a JSON body the way the daemon reads it. Go matches keys case-insensitively, keeps the
+/// last duplicate and merges repeated objects, while serde keeps only the last, so the proxy would
+/// check something else than the daemon gets. A body with keys that fold to the same name, at any
+/// level, is refused.
 pub fn parse(body: &[u8]) -> Result<Value, String> {
     serde_json::from_slice::<NoDup>(body)
         .map(|v| v.0)
-        .map_err(|e| format!("cannot parse body: {e}"))
+        .map_err(|e| format!("bad request body: {e}"))
+}
+
+/// Looks up `key` in a [`parse`]d object. Only the exact spelling is accepted, so the proxy and
+/// the daemon read the same field: `labels` would also set `Labels`.
+pub fn field<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    let obj = v.as_object().ok_or("request body is not a JSON object")?;
+    match obj.keys().find(|k| *k != key && fold(k) == fold(key)) {
+        Some(k) => Err(format!("body field {k:?} must be spelled {key:?}")),
+        None => Ok(obj.get(key)),
+    }
 }
 
 /// Folds a key the way Go's encoding/json matches it to a field. Beyond ASCII case, Unicode
 /// simple folding maps only the Kelvin sign (to k) and the long s (to s) onto ASCII letters.
-pub fn fold(key: &str) -> String {
+fn fold(key: &str) -> String {
     key.to_lowercase().replace('\u{17F}', "s")
 }
 
@@ -78,7 +85,7 @@ impl<'de> Visitor<'de> for NoDupVisitor {
         let (mut seen, mut fields) = (HashSet::new(), Map::new());
         while let Some((k, NoDup(v))) = map.next_entry::<String, NoDup>()? {
             if !seen.insert(fold(&k)) {
-                return Err(de::Error::custom(format!("duplicate key {k:?}")));
+                return Err(de::Error::custom(format!("repeated key {k:?}")));
             }
             fields.insert(k, v);
         }
