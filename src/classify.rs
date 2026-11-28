@@ -33,6 +33,24 @@ pub fn classify(method: &Method, path: &str) -> Classified {
         ("GET", ["containers", "json"]) => checked(Resource::Container, "list", None),
         ("GET", ["containers", id, "json"]) => checked(Resource::Container, "inspect", Some(id)),
         ("DELETE", ["containers", id]) => checked(Resource::Container, "delete", Some(id)),
+        // Exec follow-ups by exec ID: the exec was checked when it was created.
+        ("POST", ["exec", _, "start" | "resize"]) | ("GET", ["exec", _, "json"]) => {
+            Classified::Open
+        }
+        ("POST", ["containers", id, "exec"]) => checked(Resource::Container, "exec", Some(id)),
+        // resize comes with attach (and run -it) when the client has a TTY
+        ("POST", ["containers", id, "attach" | "resize"]) => {
+            checked(Resource::Container, "attach", Some(id))
+        }
+        ("GET", ["containers", id, "logs"]) => checked(Resource::Container, "logs", Some(id)),
+        // HEAD stats a path, which docker cp does before copying in either direction.
+        // export returns the whole filesystem, so it reads like cp out.
+        ("GET" | "HEAD", ["containers", id, "archive"]) | ("GET", ["containers", id, "export"]) => {
+            checked(Resource::Container, "archive-read", Some(id))
+        }
+        ("PUT", ["containers", id, "archive"]) => {
+            checked(Resource::Container, "archive-write", Some(id))
+        }
         _ => Classified::Unknown,
     }
 }
