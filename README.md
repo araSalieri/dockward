@@ -4,7 +4,7 @@ A Docker socket proxy with name rules. It looks like a Docker daemon on TCP `:23
 
 ## Setup
 
-`example/compose.yaml` runs Hermes Agent and the proxy. It holds, inline, a policy that allows CRUD on everything except `deployment-*` containers and images, and no prune.
+`example/compose.yaml` runs Hermes Agent and the proxy. It holds the policy inline, which allows CRUD on everything except `deployment-*` containers and images, and no prune.
 
 ```sh
 cd example
