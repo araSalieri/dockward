@@ -8,6 +8,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::UnixStream;
 
+use crate::classify::image_ref;
 use crate::config::Resource;
 use crate::policy::Target;
 
@@ -19,6 +20,7 @@ pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<
         Resource::Container => (format!("/containers/{id}/json"), "/Config/Labels"),
         Resource::Volume => (format!("/volumes/{id}"), "/Labels"),
         Resource::Network => (format!("/networks/{id}"), "/Labels"),
+        Resource::Image => (format!("/images/{id}/json"), "/Config/Labels"),
         r => return Err(format!("no resolver for {}", r.as_str())),
     };
     let (status, body) = get(socket, &path).await.map_err(|e| e.to_string())?;
@@ -32,14 +34,39 @@ pub async fn resolve(socket: &Path, resource: Resource, id: &str) -> Result<Vec<
         return Err(format!("inspect returned {status}"));
     }
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    let name = v["Name"].as_str().ok_or("inspect has no Name")?;
     let labels: Option<HashMap<String, String>> =
         serde_json::from_value(v.pointer(labels).cloned().unwrap_or_default())
             .map_err(|e| e.to_string())?;
-    Ok(vec![Target {
-        name: name.to_string(),
-        labels: labels.unwrap_or_default(),
-    }])
+    let labels = labels.unwrap_or_default();
+    let names = match resource {
+        // Every tag of the image. An untagged image is checked by the identifier as written.
+        Resource::Image => {
+            let tags: Option<Vec<String>> =
+                serde_json::from_value(v["RepoTags"].clone()).map_err(|e| e.to_string())?;
+            match tags {
+                Some(tags) if !tags.is_empty() => tags,
+                _ => vec![id.to_string()],
+            }
+        }
+        _ => vec![v["Name"].as_str().ok_or("inspect has no Name")?.to_string()],
+    };
+    Ok(names
+        .into_iter()
+        .map(|name| Target {
+            name,
+            labels: labels.clone(),
+        })
+        .collect())
+}
+
+/// Deleting one tag of an image by its name only removes that tag, so only that tag is checked.
+/// By ID or digest the whole image may go, so every tag is.
+pub fn deleted_tags(id: &str, tags: Vec<Target>) -> Vec<Target> {
+    let named = image_ref(id);
+    match tags.iter().find(|t| t.name == named && !id.contains('@')) {
+        Some(t) => vec![t.clone()],
+        None => tags,
+    }
 }
 
 async fn get(socket: &Path, path: &str) -> Result<(StatusCode, Bytes), Box<dyn std::error::Error>> {
