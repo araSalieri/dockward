@@ -557,6 +557,10 @@ fn privileged_exec_is_always_rejected() {
     for body in [
         r#"{"Cmd":["true"],"privileged":true}"#,
         r#"{"Cmd":["true"],"Privileged":false,"PRIVILEGED":true}"#,
+        // duplicate keys (case-folded) are refused outright, even harmless ones
+        r#"{"Cmd":["true"],"cmd":["true"]}"#,
+        // Go also folds the Kelvin sign to k and the long s to s
+        "{\"Cmd\":[\"true\"],\"DetachKeys\":\"\",\"detach\u{212A}ey\u{17F}\":\"\"}",
         r#"{"Cmd":["true"],"Privileged":"#,
     ] {
         let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();

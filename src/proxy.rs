@@ -9,7 +9,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use serde_json::Value;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, UnixStream};
 
@@ -187,16 +186,7 @@ async fn guard_exec(req: &mut Request<Body>) -> Result<(), String> {
         .map_err(|e| format!("cannot read exec body: {e}"))?
         .to_bytes();
     *req.body_mut() = Either::Right(Full::new(bytes.clone()));
-    let fields: serde_json::Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("cannot parse exec body: {e}"))?;
-    // The daemon matches keys case-insensitively and the last duplicate wins, so any non-false match is rejected.
-    let privileged = fields.iter().any(|(k, v)| {
-        k.to_lowercase() == "privileged" && !matches!(v, Value::Bool(false) | Value::Null)
-    });
-    if privileged {
-        return Err("privileged exec is never allowed".into());
-    }
-    Ok(())
+    crate::guard::exec(&bytes)
 }
 
 async fn forward(
