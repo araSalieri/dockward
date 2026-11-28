@@ -588,7 +588,10 @@ rules:
     ));
     // Docker reads `name` as `Name`, and with both the last one wins.
     for (body, reason) in [
-        (format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#), "repeated key"),
+        (
+            format!(r#"{{"Name": "{ok}", "name": "{deployment}"}}"#),
+            "repeated key",
+        ),
         (format!(r#"{{"name": "{deployment}"}}"#), "must be spelled"),
     ] {
         let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
@@ -807,5 +810,31 @@ rules:
     let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     assert!(resp.contains("repeated"), "{resp}");
+    assert!(!Removed::exists("volume", &name));
+}
+
+#[test]
+fn volume_create_with_driver_opts_is_denied() {
+    let p = prefix();
+    let name = format!("{p}-hostroot");
+    let _made = Removed("volume", vec![name.clone()]);
+    let proxy = Proxy::start("rules: [{resource: volume, actions: [create], effect: allow}]");
+    // A local volume with these options is a bind mount of the host root.
+    let out = proxy.docker(&[
+        "volume",
+        "create",
+        "-o",
+        "type=none",
+        "-o",
+        "o=bind",
+        "-o",
+        "device=/",
+        &name,
+    ]);
+    assert!(
+        stderr(&out).contains("DriverOpts are always denied"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!Removed::exists("volume", &name));
 }

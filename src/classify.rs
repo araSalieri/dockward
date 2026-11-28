@@ -95,6 +95,13 @@ fn strip_version(path: &str) -> &str {
 pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
     let Strict(v) = serde_json::from_slice(body).map_err(|e| format!("bad request body: {e}"))?;
     if r.action == "create" {
+        // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
+        let opts = field(&v, "DriverOpts")?;
+        if r.resource == Resource::Volume
+            && opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new()))
+        {
+            return Err("volume DriverOpts are always denied".into());
+        }
         let name = match field(&v, "Name")? {
             None => "",
             Some(n) => n.as_str().ok_or("Name is not a string")?,
