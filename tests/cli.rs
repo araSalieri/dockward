@@ -1343,7 +1343,8 @@ rules:
 /// A proxy that allows every container create, in front of a fake daemon that answers `_ping`
 /// (the CLI gives up without it) and fails anything else with "fake daemon got ...".
 /// So a create the guard lets through never reaches the real daemon.
-fn create_proxy_with_fake_daemon() -> Proxy {
+/// `extra` is appended to the config, for `bind_paths`.
+fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
     use std::io::{Read, Write};
     let socket = std::env::temp_dir().join(format!("{}-fake.sock", prefix()));
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1382,14 +1383,14 @@ fn create_proxy_with_fake_daemon() -> Proxy {
         }
     });
     Proxy::start_with(
-        "rules: [{resource: container, actions: [create], effect: allow}]",
+        &format!("rules: [{{resource: container, actions: [create], effect: allow}}]\n{extra}"),
         &[("DOCKER_SOCKET", socket.as_os_str())],
     )
 }
 
 #[test]
 fn create_escape_hatches_are_always_rejected() {
-    let proxy = create_proxy_with_fake_daemon();
+    let proxy = create_proxy_with_fake_daemon("");
     for (flags, field) in [
         (&["--privileged"][..], "Privileged"),
         (&["--cap-add", "NET_ADMIN"], "CapAdd"),
@@ -1399,6 +1400,11 @@ fn create_escape_hatches_are_always_rejected() {
         (&["--network", "host"], "NetworkMode"),
         (&["--security-opt", "seccomp=unconfined"], "SecurityOpt"),
         (&["--security-opt", "apparmor=unconfined"], "SecurityOpt"),
+        (
+            &["-v", "/var/run/docker.sock:/var/run/docker.sock"],
+            "Binds",
+        ),
+        (&["--mount", "type=bind,src=/,dst=/host"], "Mounts"),
     ] {
         let out = proxy.docker(&[&["run", "--rm"], flags, &["busybox", "true"]].concat());
         assert!(!out.status.success(), "{flags:?} was allowed");
@@ -1415,4 +1421,60 @@ fn create_escape_hatches_are_always_rejected() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn binds_need_the_bind_path_allowlist() {
+    let p = prefix();
+    let dir = std::env::temp_dir().join(&p);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    let allow = format!("bind_paths: [\"{dir}(/.*)?\"]");
+
+    // outside the allowlist, also after the daemon cleans the path
+    let proxy = create_proxy_with_fake_daemon(&allow);
+    for (flags, field) in [
+        (["-v", &format!("{dir}/../:/h")], "Binds"),
+        (["-v", &format!("{dir}x:/h")], "Binds"),
+        (
+            ["--mount", &format!("type=bind,src={dir}/sub/../..,dst=/h")],
+            "Mounts",
+        ),
+    ] {
+        let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    // under the allowlist, and named volumes and tmpfs, on the real daemon
+    let [name, vol, vol2] = [format!("{p}-x"), format!("{p}-vol"), format!("{p}-vol2")];
+    let _vols = Removed("volume", vec![vol.clone(), vol2.clone()]);
+    let _made = Containers(vec![name.clone()]);
+    let proxy = Proxy::start(&format!(
+        "rules: [{{resource: container, actions: [create], effect: allow}}]\n{allow}"
+    ));
+    let out = proxy.docker(&[
+        "create",
+        "--name",
+        &name,
+        "-v",
+        &format!("{dir}/sub:/a"),
+        "--mount",
+        &format!("type=bind,src={dir},dst=/b"),
+        "-v",
+        &format!("{vol}:/c"),
+        "--mount",
+        &format!("type=volume,src={vol2},dst=/d"),
+        "--tmpfs",
+        "/e",
+        "--mount",
+        "type=tmpfs,dst=/f",
+        "busybox",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    drop(_made);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

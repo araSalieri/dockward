@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use hyper::Method;
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::config::{ACTIONS, Resource};
@@ -169,10 +170,14 @@ fn strip_version(path: &str) -> &str {
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
-pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
+pub fn body_checks(
+    r: Request,
+    body: &[u8],
+    bind_paths: &[Regex],
+) -> Result<Vec<(Request, Option<Target>)>, String> {
     let v = parse(body)?;
     if r.resource == Resource::Container && r.action == "create" {
-        create(&v)?;
+        create(&v, bind_paths)?;
     }
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.

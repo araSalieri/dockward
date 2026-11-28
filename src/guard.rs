@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use regex::Regex;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -16,7 +17,7 @@ pub fn exec(body: &[u8]) -> Result<(), String> {
 
 /// Rejects a container create body that escapes to the host, whatever the rules say.
 /// The error names the field that caused it.
-pub fn create(v: &Value) -> Result<(), String> {
+pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
     let Some(hc) = field(v, "HostConfig")?.filter(|hc| !hc.is_null()) else {
         return Ok(());
     };
@@ -48,7 +49,50 @@ pub fn create(v: &Value) -> Result<(), String> {
             return never(&format!("SecurityOpt {opt}"));
         }
     }
+    let bind = |src: &str, f: &str| {
+        // the daemon cleans the path before it mounts it
+        let clean = clean(src);
+        if !src.starts_with('/') || !bind_paths.iter().any(|r| r.is_match(&clean)) {
+            return Err(format!("HostConfig.{f} source {src} is not in bind_paths"));
+        }
+        Ok(())
+    };
+    for b in strings(field(hc, "Binds")?, "Binds")? {
+        // `src:dst[:opts]`. A source with a `/` is a host path, volume names can't have one.
+        let src = b.split(':').next().unwrap_or("");
+        if src.contains('/') {
+            bind(src, "Binds")?;
+        }
+    }
+    for m in field(hc, "Mounts")?
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let source = field(m, "Source")?.and_then(Value::as_str).unwrap_or("");
+        match field(m, "Type")?.and_then(Value::as_str).unwrap_or("") {
+            "bind" => bind(source, "Mounts")?,
+            "tmpfs" => {}
+            "volume" => {}
+            t => return never(&format!("Mounts type {t:?}")),
+        }
+    }
     Ok(())
+}
+
+/// Lexically cleans an absolute path like Go's `path.Clean`.
+fn clean(path: &str) -> String {
+    let mut parts = Vec::new();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// A string array field, or no strings when it is missing or null.
