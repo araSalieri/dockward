@@ -3,6 +3,7 @@ mod classify;
 mod config;
 mod policy;
 mod proxy;
+mod resolve;
 
 use std::env::var;
 use std::process::exit;

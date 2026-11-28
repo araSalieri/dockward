@@ -26,11 +26,16 @@ struct Proxy {
 
 impl Proxy {
     fn start(policy: &str) -> Proxy {
+        Proxy::start_with(policy, &[])
+    }
+
+    fn start_with(policy: &str, env: &[(&str, &std::ffi::OsStr)]) -> Proxy {
         let config = std::env::temp_dir().join(format!("{}.yaml", prefix()));
         std::fs::write(&config, policy).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
             .env("PROXY_CONFIG", &config)
             .env("PROXY_LISTEN", "127.0.0.1:0")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -240,6 +245,10 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
             "rule 1: bad name regex",
         ),
         (
+            "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            "rule 1: bad label env regex",
+        ),
+        (
             "rules: [{resource: spaceship, actions: [delete], effect: deny}]",
             "unknown variant `spaceship`",
         ),
@@ -345,4 +354,122 @@ rules:
     conn.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     assert!(Containers::exists(&deployment));
+}
+
+fn container_id(name: &str) -> String {
+    let out = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}", name])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn rm_by_full_id_or_id_prefix_is_denied_by_name_rule() {
+    let p = prefix();
+    let deployment = format!("{p}-deployment-x");
+    let _guard = Containers::create(std::slice::from_ref(&deployment));
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [delete], effect: allow}}
+  - {{resource: container, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+    let id = container_id(&deployment);
+    for target in [&id[..], &id[..12]] {
+        let out = proxy.docker(&["rm", target]);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{target}: {}",
+            stderr(&out)
+        );
+        assert!(Containers::exists(&deployment));
+    }
+}
+
+#[test]
+fn rm_of_a_missing_container_gets_dockers_404() {
+    let p = prefix();
+    let proxy = Proxy::start(&format!(
+        "rules: [{{resource: container, actions: [delete], name: '{p}-.*', effect: allow}}]"
+    ));
+    let out = proxy.docker(&["rm", &format!("{p}-missing")]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("No such container"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_failed_lookup_other_than_404_is_denied() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    let dir = std::env::temp_dir().join(prefix());
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("docker.sock");
+    // A daemon that fails every request with a 500.
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().map_while(Result::ok) {
+            let _ = conn.read(&mut [0; 4096]);
+            let _ = conn.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let proxy = Proxy::start_with(
+        "rules: [{resource: container, actions: [delete], effect: allow}]",
+        &[("DOCKER_SOCKET", socket.as_os_str())],
+    );
+    let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+    write!(
+        conn,
+        "DELETE /containers/anything HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("cannot look up container"), "{resp}");
+}
+
+#[test]
+fn rm_is_denied_by_label_rule_whatever_the_name() {
+    let p = prefix();
+    let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
+    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    for (name, env) in [(&prod, "prod"), (&preprod, "preprod")] {
+        let out = Command::new("docker")
+            .args(["create", "--name", name, "--label"])
+            .arg(format!("env={env}"))
+            .args(["busybox", "true"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "create {name}: {}", stderr(&out));
+    }
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [delete], effect: allow}
+  - {resource: container, actions: [delete], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+
+    for target in [prod.clone(), container_id(&prod)[..12].to_string()] {
+        let out = proxy.docker(&["rm", &target]);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{target}: {}",
+            stderr(&out)
+        );
+        assert!(Containers::exists(&prod));
+    }
+
+    // `prod` must match the whole value, so `preprod` is not caught
+    let out = proxy.docker(&["rm", &preprod]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
