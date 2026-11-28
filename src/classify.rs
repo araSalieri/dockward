@@ -38,6 +38,10 @@ pub fn classify(method: &Method, path: &str) -> Classified {
             Classified::Open
         }
         ("POST", ["containers", id, "exec"]) => checked(Resource::Container, "exec", Some(id)),
+        // resize comes with attach (and run -it) when the client has a TTY
+        ("POST", ["containers", id, "attach" | "resize"]) => {
+            checked(Resource::Container, "attach", Some(id))
+        }
         _ => Classified::Unknown,
     }
 }

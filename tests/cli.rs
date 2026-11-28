@@ -357,12 +357,13 @@ rules:
 }
 
 /// Runs `busybox sleep` containers straight on the daemon, removed on drop.
-fn run_containers(names: &[String]) -> Containers {
+fn run_containers(names: &[String], cmd: &[&str]) -> Containers {
     let mut guard = Containers(Vec::new());
     for name in names {
         guard.0.push(name.clone());
         let out = Command::new("docker")
-            .args(["run", "-d", "--name", name, "busybox", "sleep", "600"])
+            .args(["run", "-d", "--name", name, "busybox"])
+            .args(cmd)
             .output()
             .unwrap();
         assert!(out.status.success(), "run {name}: {}", stderr(&out));
@@ -374,7 +375,7 @@ fn run_containers(names: &[String]) -> Containers {
 fn exec_is_denied_by_name_rule() {
     let p = prefix();
     let deployment = format!("{p}-deployment-x");
-    let _guard = run_containers(std::slice::from_ref(&deployment));
+    let _guard = run_containers(std::slice::from_ref(&deployment), &["sleep", "600"]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -396,7 +397,7 @@ fn interactive_exec_works_on_an_allowed_container() {
     use std::io::Write;
     let p = prefix();
     let allowed = format!("{p}-allowed-x");
-    let _guard = run_containers(std::slice::from_ref(&allowed));
+    let _guard = run_containers(std::slice::from_ref(&allowed), &["sleep", "600"]);
     let proxy =
         Proxy::start("rules: [{resource: container, actions: [inspect, exec], effect: allow}]");
     // No TTY in tests, so drive the shell over piped stdin.
@@ -420,6 +421,45 @@ fn interactive_exec_works_on_an_allowed_container() {
         String::from_utf8_lossy(&out.stdout).starts_with("hello from "),
         "{}",
         String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn attach_follows_attach_rules_and_streams_output() {
+    let p = prefix();
+    let [deployment, allowed] = [format!("{p}-deployment-x"), format!("{p}-allowed-x")];
+    let _guard = run_containers(
+        &[deployment.clone(), allowed.clone()],
+        &["sh", "-c", "while true; do echo tick; sleep 0.2; done"],
+    );
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [inspect, attach], effect: allow}}
+  - {{resource: container, actions: [attach], name: "{p}-deployment-.*", effect: deny}}
+"#
+    ));
+
+    // The CLI shows only the status for a refused upgrade, so the rule is checked in the audit log.
+    let out = proxy.docker(&["attach", "--no-stdin", &deployment]);
+    assert!(stderr(&out).contains("received 403"), "{}", stderr(&out));
+    let denied = std::iter::from_fn(|| Some(proxy.next_log()))
+        .find(|l| l["action"] == "attach")
+        .unwrap();
+    assert_eq!(denied["result"], "deny");
+    assert_eq!(denied["rule"], 2);
+
+    // attach streams until the container stops, so cut it off after a few ticks
+    let out = Command::new("timeout")
+        .args(["3", "docker", "attach", "--no-stdin", &allowed])
+        .env("DOCKER_HOST", format!("tcp://{}", proxy.addr))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.matches("tick").count() >= 3,
+        "stdout: {stdout}\nstderr: {}",
+        stderr(&out)
     );
 }
 
