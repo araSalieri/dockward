@@ -484,6 +484,52 @@ fn logs_follow_streams_until_interrupted() {
     assert!(stdout.matches("tick").count() >= 10, "{stdout}");
 }
 
+#[test]
+fn cp_follows_archive_read_and_write_rules() {
+    let p = prefix();
+    let [deployment, readonly, allowed] = [
+        format!("{p}-deployment-x"),
+        format!("{p}-readonly-x"),
+        format!("{p}-allowed-x"),
+    ];
+    let _guard = Containers::create(&[deployment.clone(), readonly.clone(), allowed.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [archive-read, archive-write], effect: allow}}
+  - {{resource: container, actions: [archive-read], name: "{p}-deployment-.*", effect: deny}}
+  - {{resource: container, actions: [archive-write], name: "{p}-(deployment|readonly)-.*", effect: deny}}
+"#
+    ));
+    let dir = std::env::temp_dir().join(&p);
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("in.txt");
+    std::fs::write(&file, "hello").unwrap();
+    let file = file.to_str().unwrap();
+    let back = dir.join("out.txt");
+    let back = back.to_str().unwrap();
+
+    let out = proxy.docker(&["cp", &format!("{deployment}:/etc/hostname"), back]);
+    let denied_out = stderr(&out);
+    // cp in stats the destination first, which reads the container, so the write rule needs read allowed
+    let out = proxy.docker(&["cp", file, &format!("{readonly}:/tmp/in.txt")]);
+    let denied_in = stderr(&out);
+    let out = proxy.docker(&["cp", file, &format!("{deployment}:/tmp/in.txt")]);
+    let denied_in_protected = !out.status.success();
+
+    let into = proxy.docker(&["cp", file, &format!("{allowed}:/tmp/in.txt")]);
+    let outof = proxy.docker(&["cp", &format!("{allowed}:/tmp/in.txt"), back]);
+    let copied = std::fs::read_to_string(back).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(denied_out.contains("denied by rule 2"), "{denied_out}");
+    assert!(denied_in.contains("denied by rule 3"), "{denied_in}");
+    assert!(denied_in_protected);
+    assert!(into.status.success(), "{}", stderr(&into));
+    assert!(outof.status.success(), "{}", stderr(&outof));
+    assert_eq!(copied, "hello");
+}
+
 fn container_id(name: &str) -> String {
     let out = Command::new("docker")
         .args(["inspect", "--format", "{{.Id}}", name])
