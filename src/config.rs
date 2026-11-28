@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use regex::Regex;
 use serde::Deserialize;
 
@@ -70,6 +72,8 @@ pub struct Rule {
     pub actions: Vec<String>,
     /// Full-match regex, compiled as `^(?:...)$`. `None` matches any name.
     pub name: Option<Regex>,
+    /// Exact key, full-match value regex. Every pair must match.
+    pub labels: Vec<(String, Regex)>,
     pub effect: Effect,
     /// How the rule reads in the config, used in deny messages.
     pub text: String,
@@ -93,6 +97,8 @@ struct RawRule {
     resource: Resource,
     actions: Vec<String>,
     name: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
     effect: Effect,
 }
 
@@ -113,13 +119,15 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
             return Err(format!("rule {n}: unknown action {a:?}"));
         }
     }
-    let name = r
-        .name
-        .as_deref()
-        .map(|p| {
-            Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("rule {n}: bad name regex: {e}"))
-        })
-        .transpose()?;
+    let full = |p: &str, what: &str| {
+        Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("rule {n}: bad {what} regex: {e}"))
+    };
+    let name = r.name.as_deref().map(|p| full(p, "name")).transpose()?;
+    let labels = r
+        .labels
+        .iter()
+        .map(|(k, v)| Ok((k.clone(), full(v, &format!("label {k}"))?)))
+        .collect::<Result<_, String>>()?;
     let mut text = format!(
         "rule {n} ({} {} [{}]",
         if r.effect == Effect::Allow {
@@ -133,11 +141,16 @@ fn compile(n: usize, r: RawRule) -> Result<Rule, String> {
     if let Some(p) = &r.name {
         text += &format!(" name={p}");
     }
+    if !r.labels.is_empty() {
+        let pairs: Vec<String> = r.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        text += &format!(" labels={{{}}}", pairs.join(", "));
+    }
     text += ")";
     Ok(Rule {
         resource: r.resource,
         actions: r.actions,
         name,
+        labels,
         effect: r.effect,
         text,
     })

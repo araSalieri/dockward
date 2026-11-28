@@ -245,6 +245,10 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
             "rule 1: bad name regex",
         ),
         (
+            "rules: [{resource: container, actions: [delete], labels: {env: '('}, effect: deny}]",
+            "rule 1: bad label env regex",
+        ),
+        (
             "rules: [{resource: spaceship, actions: [delete], effect: deny}]",
             "unknown variant `spaceship`",
         ),
@@ -431,4 +435,41 @@ fn a_failed_lookup_other_than_404_is_denied() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     assert!(resp.contains("cannot look up container"), "{resp}");
+}
+
+#[test]
+fn rm_is_denied_by_label_rule_whatever_the_name() {
+    let p = prefix();
+    let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
+    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    for (name, env) in [(&prod, "prod"), (&preprod, "preprod")] {
+        let out = Command::new("docker")
+            .args(["create", "--name", name, "--label"])
+            .arg(format!("env={env}"))
+            .args(["busybox", "true"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "create {name}: {}", stderr(&out));
+    }
+    let proxy = Proxy::start(
+        r#"
+rules:
+  - {resource: container, actions: [delete], effect: allow}
+  - {resource: container, actions: [delete], labels: {env: "prod"}, effect: deny}
+"#,
+    );
+
+    for target in [prod.clone(), container_id(&prod)[..12].to_string()] {
+        let out = proxy.docker(&["rm", &target]);
+        assert!(
+            stderr(&out).contains("denied by rule 2"),
+            "{target}: {}",
+            stderr(&out)
+        );
+        assert!(Containers::exists(&prod));
+    }
+
+    // `prod` must match the whole value, so `preprod` is not caught
+    let out = proxy.docker(&["rm", &preprod]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
