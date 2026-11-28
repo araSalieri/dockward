@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use hyper::Method;
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::config::{ACTIONS, Resource};
-use crate::guard;
+use crate::guard::{create, field, parse};
 use crate::policy::{Request, Target};
 
 #[derive(Debug)]
@@ -327,8 +328,15 @@ fn has_tag(r: &str) -> bool {
 /// The checks a [`Classified::WithBody`] request needs, given its body.
 /// A `Some` target is checked as given, `None` means look up the request's target on the daemon.
 /// Create checks the name (`Name` in the body, or the `name` query param for containers) and `Labels`; network connect and disconnect also check `Container`.
-pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Target>)>, String> {
-    let v = guard::parse(body).map_err(|e| format!("bad request body: {e}"))?;
+pub fn body_checks(
+    r: Request,
+    body: &[u8],
+    bind_paths: &[Regex],
+) -> Result<Vec<(Request, Option<Target>)>, String> {
+    let v = parse(body)?;
+    if r.resource == Resource::Container && r.action == "create" {
+        create(&v, bind_paths)?;
+    }
     if r.action == "create" {
         // Local opts `type=none,o=bind,device=/` make a host bind. shortcut: denies any opts, allowlist them if a client needs some.
         let opts = field(&v, "DriverOpts")?;
@@ -365,17 +373,4 @@ pub fn body_checks(r: Request, body: &[u8]) -> Result<Vec<(Request, Option<Targe
         target: Some(container.to_string()),
     };
     Ok(vec![(r, None), (c, None)])
-}
-
-/// Docker decodes JSON keys case-insensitively, so `name` would also set `Name`.
-/// Only the exact spelling is accepted, so the proxy and the daemon read the same field.
-fn field<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
-    let obj = v.as_object().ok_or("request body is not a JSON object")?;
-    match obj
-        .keys()
-        .find(|k| *k != key && guard::fold(k) == guard::fold(key))
-    {
-        Some(k) => Err(format!("body field {k:?} must be spelled {key:?}")),
-        None => Ok(obj.get(key)),
-    }
 }

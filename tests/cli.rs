@@ -1672,3 +1672,196 @@ fn a_query_the_daemon_would_read_differently_is_denied() {
     conn.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 }
+
+/// A proxy that allows every container create, in front of a fake daemon that answers `_ping`
+/// (the CLI gives up without it) and fails anything else with "fake daemon got ...".
+/// So a create the guard lets through never reaches the real daemon.
+/// `extra` is appended to the config, for `bind_paths`.
+fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
+    use std::io::{Read, Write};
+    let socket = std::env::temp_dir().join(format!("{}-fake.sock", prefix()));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().map_while(Result::ok) {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let line = head.lines().next().unwrap_or("").to_string();
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            let _ = conn.read_exact(&mut vec![0; len]);
+            let resp = if line.contains("/_ping") {
+                let body = if line.starts_with("HEAD") { "" } else { "OK" };
+                format!(
+                    "HTTP/1.1 200 OK\r\nApi-Version: 1.45\r\nOstype: linux\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}"
+                )
+            } else {
+                let body =
+                    serde_json::json!({ "message": format!("fake daemon got {line}") }).to_string();
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+    Proxy::start_with(
+        &format!("rules: [{{resource: container, actions: [create], effect: allow}}]\n{extra}"),
+        &[("DOCKER_SOCKET", socket.as_os_str())],
+    )
+}
+
+#[test]
+fn create_escape_hatches_are_always_rejected() {
+    let proxy = create_proxy_with_fake_daemon("");
+    for (flags, field) in [
+        (&["--privileged"][..], "Privileged"),
+        (&["--cap-add", "NET_ADMIN"], "CapAdd"),
+        (&["--device", "/dev/null:/dev/xnull"], "Devices"),
+        (&["--pid", "host"], "PidMode"),
+        (&["--ipc", "host"], "IpcMode"),
+        (&["--network", "host"], "NetworkMode"),
+        (&["--security-opt", "seccomp=unconfined"], "SecurityOpt"),
+        (&["--security-opt", "apparmor=unconfined"], "SecurityOpt"),
+        (
+            &["-v", "/var/run/docker.sock:/var/run/docker.sock"],
+            "Binds",
+        ),
+        (&["--mount", "type=bind,src=/,dst=/host"], "Mounts"),
+    ] {
+        let out = proxy.docker(&[&["run", "--rm"], flags, &["busybox", "true"]].concat());
+        assert!(!out.status.success(), "{flags:?} was allowed");
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+    // the rules allow it, so a plain create gets through
+    let out = proxy.docker(&["create", "busybox"]);
+    assert!(
+        stderr(&out).contains("fake daemon got POST"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn binds_need_the_bind_path_allowlist() {
+    let p = prefix();
+    let dir = std::env::temp_dir().join(&p);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let dir = dir.to_str().unwrap().to_string();
+    let allow = format!("bind_paths: [\"{dir}(/.*)?\"]");
+
+    // outside the allowlist, also after the daemon cleans the path
+    let proxy = create_proxy_with_fake_daemon(&allow);
+    for (flags, field) in [
+        (["-v", &format!("{dir}/../:/h")], "Binds"),
+        (["-v", &format!("{dir}x:/h")], "Binds"),
+        (
+            ["--mount", &format!("type=bind,src={dir}/sub/../..,dst=/h")],
+            "Mounts",
+        ),
+    ] {
+        let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    // under the allowlist, and named volumes and tmpfs, on the real daemon
+    let [name, vol, vol2] = [format!("{p}-x"), format!("{p}-vol"), format!("{p}-vol2")];
+    let _vols = Removed("volume", vec![vol.clone(), vol2.clone()]);
+    let _made = Containers(vec![name.clone()]);
+    let proxy = Proxy::start(&format!(
+        "rules: [{{resource: container, actions: [create], effect: allow}}]\n{allow}"
+    ));
+    let out = proxy.docker(&[
+        "create",
+        "--name",
+        &name,
+        "-v",
+        &format!("{dir}/sub:/a"),
+        "--mount",
+        &format!("type=bind,src={dir},dst=/b"),
+        "-v",
+        &format!("{vol}:/c"),
+        "--mount",
+        &format!("type=volume,src={vol2},dst=/d"),
+        "--tmpfs",
+        "/e",
+        "--mount",
+        "type=tmpfs,dst=/f",
+        "busybox",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    drop(_made);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn create_guard_covers_namespace_joins_and_other_escapes() {
+    let proxy = create_proxy_with_fake_daemon("");
+    for (flags, field) in [
+        (&["--pid", "container:x"][..], "PidMode"),
+        (&["--ipc", "container:x"], "IpcMode"),
+        (&["--network", "container:x"], "NetworkMode"),
+        (&["--volumes-from", "x"], "VolumesFrom"),
+        (
+            &[
+                "--mount",
+                "type=volume,src=v,dst=/v,volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/",
+            ],
+            "Mounts",
+        ),
+        (&["--security-opt", "systempaths=unconfined"], "MaskedPaths"),
+    ] {
+        let out = proxy.docker(&[&["create"], flags, &["busybox"]].concat());
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+    let path = "/v1.45/containers/create";
+    for (host_config, reason) in [
+        (r#"{"UTSMode":"container:x"}"#, "HostConfig.UTSMode"),
+        (r#"{"NetworkMode":"HOST"}"#, "HostConfig.NetworkMode"),
+        (
+            r#"{"SecurityOpt":["seccomp:unconfined"]}"#,
+            "HostConfig.SecurityOpt",
+        ),
+        (r#"{"ReadonlyPaths":[]}"#, "HostConfig.ReadonlyPaths"),
+        (r#"{"privileged":true}"#, "must be spelled"),
+    ] {
+        let body = format!(r#"{{"Image":"busybox","HostConfig":{host_config}}}"#);
+        let resp = raw_request(&proxy.addr, "POST", path, &body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
+        assert!(resp.contains(reason), "{body}: {resp}");
+    }
+    let body = r#"{"Image":"busybox","hostconfig":{"Privileged":true}}"#;
+    let resp = raw_request(&proxy.addr, "POST", path, body);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("must be spelled"), "{resp}");
+    // what the CLI sends when none of these flags are used gets through
+    let resp = raw_request(
+        &proxy.addr,
+        "POST",
+        path,
+        r#"{"Image":"busybox","HostConfig":{"NetworkMode":"bridge","PidMode":"","VolumesFrom":null,"MaskedPaths":null,"Mounts":[{"Type":"volume","Source":"v","Target":"/v","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{}}}}]}}"#,
+    );
+    assert!(resp.contains("fake daemon got POST"), "{resp}");
+}

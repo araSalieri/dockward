@@ -119,7 +119,7 @@ async fn handle(
         Classified::WithBody(r) => {
             match body
                 .expect("body read for WithBody")
-                .and_then(|b| body_checks(r.clone(), &b))
+                .and_then(|b| body_checks(r.clone(), &b, &config.bind_paths))
             {
                 Err(e) => (
                     Some(r),

@@ -126,6 +126,8 @@ pub struct Rule {
 #[derive(Debug)]
 pub struct Config {
     pub rules: Vec<Rule>,
+    /// Host paths container create may bind mount, full-match regexes. Empty by default.
+    pub bind_paths: Vec<Regex>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +135,8 @@ pub struct Config {
 struct RawConfig {
     #[serde(default)]
     rules: Vec<RawRule>,
+    #[serde(default)]
+    bind_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +158,14 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
         .enumerate()
         .map(|(i, r)| compile(i + 1, r))
         .collect::<Result<_, _>>()?;
-    Ok(Config { rules })
+    let bind_paths = raw
+        .bind_paths
+        .iter()
+        .map(|p| {
+            Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("bad bind_paths regex: {e}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Config { rules, bind_paths })
 }
 
 fn compile(n: usize, r: RawRule) -> Result<Rule, String> {

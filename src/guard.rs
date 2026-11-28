@@ -1,35 +1,156 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use regex::Regex;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// Rejects an exec create body that asks for `Privileged`, whatever the rules say.
 pub fn exec(body: &[u8]) -> Result<(), String> {
-    let Value::Object(fields) = parse(body)? else {
-        return Err("exec body is not a JSON object".into());
-    };
-    let privileged = fields
-        .iter()
-        .any(|(k, v)| fold(k) == "privileged" && !matches!(v, Value::Bool(false) | Value::Null));
-    if privileged {
+    let v = parse(body)?;
+    if field(&v, "Privileged")?.is_some_and(|p| !matches!(p, Value::Bool(false) | Value::Null)) {
         return Err("privileged exec is never allowed".into());
     }
     Ok(())
 }
 
-/// Parses JSON the way the guard needs: the daemon matches keys case-insensitively and takes the
-/// last duplicate, so a body with keys that collide after case folding, at any level, is refused.
+/// Rejects a container create body that escapes to the host, whatever the rules say.
+/// The error names the field that caused it.
+pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
+    let Some(hc) = field(v, "HostConfig")?.filter(|hc| !hc.is_null()) else {
+        return Ok(());
+    };
+    let never = |f: &str| Err(format!("HostConfig.{f} is never allowed"));
+    // null, false and empty are what the CLI sends when a flag is not used
+    let set = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    // VolumesFrom mounts everything another container has, which may be the docker socket
+    for f in ["Privileged", "CapAdd", "Devices", "VolumesFrom"] {
+        if field(hc, f)?.is_some_and(set) {
+            return never(f);
+        }
+    }
+    // `--security-opt systempaths=unconfined` sends them empty, which unmasks /proc and /sys
+    for f in ["MaskedPaths", "ReadonlyPaths"] {
+        if field(hc, f)?.is_some_and(|v| !v.is_null()) {
+            return never(f);
+        }
+    }
+    // `container:<x>` joins another container's namespaces, which gets around exec rules
+    for f in ["PidMode", "IpcMode", "NetworkMode", "UTSMode"] {
+        let mode = field(hc, f)?.and_then(Value::as_str).unwrap_or("");
+        let m = mode.to_ascii_lowercase();
+        if m == "host" || m.starts_with("container:") {
+            return never(&format!("{f} {mode}"));
+        }
+    }
+    for opt in strings(field(hc, "SecurityOpt")?, "SecurityOpt")? {
+        let o = opt.to_ascii_lowercase();
+        // the daemon still takes the old `key:value` form
+        if ["seccomp", "apparmor"]
+            .iter()
+            .any(|k| [format!("{k}=unconfined"), format!("{k}:unconfined")].contains(&o))
+        {
+            return never(&format!("SecurityOpt {opt}"));
+        }
+    }
+    let bind = |src: &str, f: &str| {
+        // the daemon cleans the path before it mounts it
+        let clean = clean(src);
+        if !src.starts_with('/') || !bind_paths.iter().any(|r| r.is_match(&clean)) {
+            return Err(format!("HostConfig.{f} source {src} is not in bind_paths"));
+        }
+        Ok(())
+    };
+    for b in strings(field(hc, "Binds")?, "Binds")? {
+        // `src:dst[:opts]`. A source with a `/` is a host path, volume names can't have one.
+        let src = b.split(':').next().unwrap_or("");
+        if src.contains('/') {
+            bind(src, "Binds")?;
+        }
+    }
+    for m in field(hc, "Mounts")?
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let source = field(m, "Source")?.and_then(Value::as_str).unwrap_or("");
+        match field(m, "Type")?.and_then(Value::as_str).unwrap_or("") {
+            "bind" => bind(source, "Mounts")?,
+            "tmpfs" => {}
+            // local driver opts `type=none,o=bind,device=/` make a host bind
+            "volume" => {
+                let opts = match field(m, "VolumeOptions")? {
+                    Some(vo) if !vo.is_null() => match field(vo, "DriverConfig")? {
+                        Some(dc) if !dc.is_null() => field(dc, "Options")?,
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new())) {
+                    return never("Mounts volume DriverConfig.Options");
+                }
+            }
+            t => return never(&format!("Mounts type {t:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Lexically cleans an absolute path like Go's `path.Clean`.
+fn clean(path: &str) -> String {
+    let mut parts = Vec::new();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// A string array field, or no strings when it is missing or null.
+fn strings<'a>(v: Option<&'a Value>, name: &str) -> Result<Vec<&'a str>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|s| s.as_str().ok_or(format!("{name} has a non-string entry")))
+            .collect(),
+        Some(_) => Err(format!("{name} is not an array")),
+    }
+}
+
+/// Parses a JSON body the way the daemon reads it. Go matches keys case-insensitively, keeps the
+/// last duplicate and merges repeated objects, while serde keeps only the last, so the proxy would
+/// check something else than the daemon gets. A body with keys that fold to the same name, at any
+/// level, is refused.
 pub fn parse(body: &[u8]) -> Result<Value, String> {
     serde_json::from_slice::<NoDup>(body)
         .map(|v| v.0)
-        .map_err(|e| format!("cannot parse body: {e}"))
+        .map_err(|e| format!("bad request body: {e}"))
+}
+
+/// Looks up `key` in a [`parse`]d object. Only the exact spelling is accepted, so the proxy and
+/// the daemon read the same field: `labels` would also set `Labels`.
+pub fn field<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    let obj = v.as_object().ok_or("request body is not a JSON object")?;
+    match obj.keys().find(|k| *k != key && fold(k) == fold(key)) {
+        Some(k) => Err(format!("body field {k:?} must be spelled {key:?}")),
+        None => Ok(obj.get(key)),
+    }
 }
 
 /// Folds a key the way Go's encoding/json matches it to a field. Beyond ASCII case, Unicode
 /// simple folding maps only the Kelvin sign (to k) and the long s (to s) onto ASCII letters.
-pub fn fold(key: &str) -> String {
+fn fold(key: &str) -> String {
     key.to_lowercase().replace('\u{17F}', "s")
 }
 
