@@ -640,3 +640,53 @@ rules:
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(Containers::exists(&renamed));
 }
+
+/// Sends one raw HTTP request to the proxy and returns the whole response.
+fn send(proxy: &Proxy, head: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut conn = std::net::TcpStream::connect(&proxy.addr).unwrap();
+    write!(
+        conn,
+        "{head}\r\nHost: docker\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+#[test]
+fn form_bodies_are_rejected() {
+    let p = prefix();
+    let [scratch, ok, sneaky] = [
+        format!("{p}-scratch-x"),
+        format!("{p}-ok"),
+        format!("{p}-sneaky"),
+    ];
+    let _guard = Containers::create(std::slice::from_ref(&scratch));
+    let _renamed = Containers(vec![ok.clone(), sneaky.clone()]);
+    let proxy = Proxy::start(&format!(
+        r#"
+rules:
+  - {{resource: container, actions: [rename, create], name: "{p}-(scratch-x|ok)", effect: allow}}
+"#
+    ));
+    // The daemon lets a form body override the query, so this would rename to `sneaky`.
+    for content_type in [
+        "application/x-www-form-urlencoded",
+        "Application/X-WWW-Form-Urlencoded; charset=utf-8",
+        "multipart/form-data; boundary=x",
+    ] {
+        let resp = send(
+            &proxy,
+            &format!(
+                "POST /v1.45/containers/{scratch}/rename?name={ok} HTTP/1.1\r\nContent-Type: {content_type}"
+            ),
+            &format!("name={sneaky}"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403"), "{content_type}: {resp}");
+        assert!(resp.contains("form"), "{resp}");
+        assert!(Containers::exists(&scratch));
+    }
+}

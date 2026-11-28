@@ -46,7 +46,17 @@ async fn handle(
 ) -> Result<Response<Body>, Infallible> {
     let mut req = req.map(Either::Left);
     let path = req.uri().path().to_string();
+    // The daemon lets form body params override the query string the rules saw. The CLI never sends forms.
+    let form = req.headers().get_all(CONTENT_TYPE).iter().any(|v| {
+        v.to_str().map_or(true, |v| {
+            let media = v.split(';').next().unwrap_or("").trim();
+            ["application/x-www-form-urlencoded", "multipart/form-data"]
+                .iter()
+                .any(|f| media.eq_ignore_ascii_case(f))
+        })
+    });
     let (checked, decision) = match classify(req.method(), &path, req.uri().query()) {
+        _ if form => (None, denied("denied: form bodies are not allowed".into())),
         Classified::Open => (
             None,
             Decision {
