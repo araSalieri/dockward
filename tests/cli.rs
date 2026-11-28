@@ -25,8 +25,7 @@ struct Proxy {
     child: Child,
     addr: String,
     logs: Receiver<String>,
-    /// The fake daemon's socket, if there is one.
-    temp: Vec<Temp>,
+    fake_socket: Option<Temp>,
 }
 
 /// A temp file or directory, removed on drop.
@@ -63,7 +62,7 @@ impl Proxy {
             child,
             addr: String::new(),
             logs,
-            temp: vec![],
+            fake_socket: None,
         };
         let first = proxy.next_log();
         proxy.addr = first["addr"]
@@ -1632,7 +1631,7 @@ fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
         &format!("rules: [{{resource: container, actions: [create], effect: allow}}]\n{extra}"),
         &[("DOCKER_SOCKET", socket.as_os_str())],
     );
-    proxy.temp.push(Temp(socket));
+    proxy.fake_socket = Some(Temp(socket));
     proxy
 }
 
