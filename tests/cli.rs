@@ -10,6 +10,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
+// For the list of every action.
+#[allow(dead_code)]
+#[path = "../src/config.rs"]
+mod config;
+
 fn prefix() -> String {
     format!(
         "dsp{:08x}",
@@ -21,7 +26,18 @@ struct Proxy {
     child: Child,
     addr: String,
     logs: Receiver<String>,
-    config: PathBuf,
+    /// The config file, and the fake daemon's socket if there is one.
+    temp: Vec<Temp>,
+}
+
+/// A temp file or directory, removed on drop.
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Proxy {
@@ -50,7 +66,7 @@ impl Proxy {
             child,
             addr: String::new(),
             logs,
-            config,
+            temp: vec![Temp(config)],
         };
         let first = proxy.next_log();
         proxy.addr = first["addr"]
@@ -82,7 +98,6 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.config);
     }
 }
 
@@ -90,46 +105,86 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-#[test]
-fn version_works_with_no_rules() {
-    let proxy = Proxy::start("rules: []");
-    let out = proxy.docker(&["version", "--format", "{{.Server.Version}}"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+#[track_caller]
+fn assert_stderr(out: &Output, want: &str) {
+    let got = stderr(out);
+    assert!(got.contains(want), "stderr has no {want:?}: {got}");
 }
 
-/// Containers created straight on the daemon, removed on drop.
-struct Containers(Vec<String>);
+/// Resources of one kind (`container`, `image`, `volume` or `network`), removed on drop.
+/// Also takes names the proxy should create, so they go away if the test fails.
+struct Cleanup(&'static str, Vec<String>);
 
-impl Containers {
-    fn create(names: &[String]) -> Containers {
-        let mut guard = Containers(Vec::new());
+impl Cleanup {
+    /// Creates each one straight on the daemon. Containers run `busybox true`.
+    fn create(kind: &'static str, names: &[String]) -> Cleanup {
+        let guard = Cleanup(kind, names.to_vec());
         for name in names {
-            guard.0.push(name.clone());
-            let out = Command::new("docker")
-                .args(["create", "--name", name, "busybox", "true"])
-                .output()
-                .unwrap();
+            let out = match kind {
+                "container" => docker(&["create", "--name", name, "busybox", "true"]),
+                _ => docker(&[kind, "create", name]),
+            };
             assert!(out.status.success(), "create {name}: {}", stderr(&out));
         }
         guard
     }
 
-    fn exists(name: &str) -> bool {
-        Command::new("docker")
-            .args(["container", "inspect", name])
-            .output()
-            .unwrap()
-            .status
-            .success()
+    /// Runs `busybox <cmd>` containers in the background.
+    fn run(names: &[String], cmd: &[&str]) -> Cleanup {
+        let guard = Cleanup("container", names.to_vec());
+        for name in names {
+            let out = docker(&[&["run", "-d", "--name", name, "busybox"], cmd].concat());
+            assert!(out.status.success(), "run {name}: {}", stderr(&out));
+        }
+        guard
+    }
+
+    /// Makes one image and gives it every tag in `tags`. The image is committed from a busybox
+    /// container, so its ID is never shared with an image the test didn't make.
+    fn image(tags: &[String]) -> Cleanup {
+        let guard = Cleanup("image", tags.to_vec());
+        let src = Cleanup::create("container", &[prefix()]);
+        let ok = |args: &[&str]| {
+            let out = docker(args);
+            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        };
+        ok(&["commit", &src.1[0], &tags[0]]);
+        for t in &tags[1..] {
+            ok(&["tag", &tags[0], t]);
+        }
+        guard
+    }
+
+    fn exists(kind: &str, name: &str) -> bool {
+        docker(&[kind, "inspect", name]).status.success()
     }
 }
 
-impl Drop for Containers {
+impl Drop for Cleanup {
     fn drop(&mut self) {
-        for name in &self.0 {
-            let _ = Command::new("docker").args(["rm", "-f", name]).output();
+        // Images by tag only: the image goes away with its last tag.
+        let force: &[&str] = if self.0 == "container" { &["-f"] } else { &[] };
+        for name in &self.1 {
+            docker(&[&[self.0, "rm"], force, &[name]].concat());
         }
     }
+}
+
+/// Runs the docker CLI straight on the daemon.
+fn docker(args: &[&str]) -> Output {
+    Command::new("docker").args(args).output().unwrap()
+}
+
+fn inspect_id(kind: &str, name: &str) -> String {
+    let out = docker(&[kind, "inspect", "--format", "{{.Id}}", name]);
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn version_works_with_no_rules() {
+    let proxy = Proxy::start("rules: []");
+    let out = proxy.docker(&["version", "--format", "{{.Server.Version}}"]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]
@@ -153,21 +208,20 @@ rules:
         format!("{p}-scratch-x"),
         format!("my-{p}-deployment-x"),
     ];
-    let _guard = Containers::create(&[deployment.clone(), scratch.clone(), mine.clone()]);
+    let _guard = Cleanup::create(
+        "container",
+        &[deployment.clone(), scratch.clone(), mine.clone()],
+    );
     let proxy = Proxy::start(&policy);
 
     let out = proxy.docker(&["rm", &deployment]);
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(Containers::exists(&deployment));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(Cleanup::exists("container", &deployment));
 
     let out = proxy.docker(&["rm", &scratch]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!Containers::exists(&scratch));
+    assert!(!Cleanup::exists("container", &scratch));
 
     // `{p}-deployment-.*` must match the whole name, so `my-{p}-deployment-x` is not caught
     let out = proxy.docker(&["rm", &mine]);
@@ -178,7 +232,7 @@ rules:
 fn ps_and_inspect_work_when_allowed() {
     let p = prefix();
     let name = format!("{p}-inspect-x");
-    let _guard = Containers::create(std::slice::from_ref(&name));
+    let _guard = Cleanup::create("container", std::slice::from_ref(&name));
     let proxy =
         Proxy::start("rules: [{resource: container, actions: [list, inspect], effect: allow}]");
 
@@ -212,22 +266,14 @@ fn ps_and_inspect_work_when_allowed() {
 fn ps_inspect_and_unknown_endpoints_get_403_without_a_rule() {
     let p = prefix();
     let name = format!("{p}-inspect-x");
-    let _guard = Containers::create(std::slice::from_ref(&name));
+    let _guard = Cleanup::create("container", std::slice::from_ref(&name));
     let proxy = Proxy::start("rules: []");
 
     let out = proxy.docker(&["ps"]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows container list"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows container list");
 
     let out = proxy.docker(&["inspect", "--type", "container", &name]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows container inspect"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows container inspect");
 
     let resp = raw_request(&proxy.addr, "GET", "/distribution/busybox/json", "");
     assert!(
@@ -257,10 +303,10 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
         ),
     ];
     for (policy, expected) in cases {
-        let config = std::env::temp_dir().join(format!("{}.yaml", prefix()));
-        std::fs::write(&config, policy).unwrap();
+        let config = Temp(std::env::temp_dir().join(format!("{}.yaml", prefix())));
+        std::fs::write(&config.0, policy).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_dockward"))
-            .env("PROXY_CONFIG", &config)
+            .env("PROXY_CONFIG", &config.0)
             .env("PROXY_LISTEN", "127.0.0.1:0")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -272,16 +318,11 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
         });
         let _ = child.kill();
         let out = child.wait_with_output().unwrap();
-        let _ = std::fs::remove_file(&config);
         assert!(
             exited && !out.status.success(),
             "proxy kept running with {policy}"
         );
-        assert!(
-            stderr(&out).contains(expected),
-            "{policy}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, expected);
     }
 }
 
@@ -289,13 +330,13 @@ fn bad_config_stops_the_proxy_with_a_clear_error() {
 fn each_request_logs_one_json_line() {
     let p = prefix();
     let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
-    let _guard = Containers::create(&[deployment.clone(), scratch.clone()]);
+    let _guard = Cleanup::create("container", &[deployment.clone(), scratch.clone()]);
     let proxy = Proxy::start(&format!(
         "rules: [{{resource: container, actions: [delete], name: '{p}-scratch-.*', effect: allow}}]"
     ));
 
     // by ID prefix, so the log shows both the identifier and the name it resolved to
-    let id = container_id(&deployment)[..12].to_string();
+    let id = inspect_id("container", &deployment)[..12].to_string();
     proxy.docker(&["rm", &id]);
     proxy.docker(&["rm", &scratch]);
 
@@ -338,7 +379,7 @@ fn percent_encoded_names_do_not_bypass_rules() {
     use std::io::{Read, Write};
     let p = prefix();
     let deployment = format!("{p}-deployment-x");
-    let _guard = Containers::create(std::slice::from_ref(&deployment));
+    let _guard = Cleanup::create("container", std::slice::from_ref(&deployment));
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -356,29 +397,14 @@ rules:
     let mut resp = String::new();
     conn.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
-    assert!(Containers::exists(&deployment));
-}
-
-/// Runs `busybox sleep` containers straight on the daemon, removed on drop.
-fn run_containers(names: &[String], cmd: &[&str]) -> Containers {
-    let mut guard = Containers(Vec::new());
-    for name in names {
-        guard.0.push(name.clone());
-        let out = Command::new("docker")
-            .args(["run", "-d", "--name", name, "busybox"])
-            .args(cmd)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "run {name}: {}", stderr(&out));
-    }
-    guard
+    assert!(Cleanup::exists("container", &deployment));
 }
 
 #[test]
 fn exec_is_denied_by_name_rule() {
     let p = prefix();
     let deployment = format!("{p}-deployment-x");
-    let _guard = run_containers(std::slice::from_ref(&deployment), &["sleep", "600"]);
+    let _guard = Cleanup::run(std::slice::from_ref(&deployment), &["sleep", "600"]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -388,11 +414,7 @@ rules:
     ));
     let out = proxy.docker(&["exec", &deployment, "sh"]);
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
 }
 
 #[test]
@@ -400,7 +422,7 @@ fn interactive_exec_works_on_an_allowed_container() {
     use std::io::Write;
     let p = prefix();
     let allowed = format!("{p}-allowed-x");
-    let _guard = run_containers(std::slice::from_ref(&allowed), &["sleep", "600"]);
+    let _guard = Cleanup::run(std::slice::from_ref(&allowed), &["sleep", "600"]);
     let proxy =
         Proxy::start("rules: [{resource: container, actions: [inspect, exec], effect: allow}]");
     // No TTY in tests, so drive the shell over piped stdin.
@@ -431,7 +453,7 @@ fn interactive_exec_works_on_an_allowed_container() {
 fn attach_follows_attach_rules_and_streams_output() {
     let p = prefix();
     let [deployment, allowed] = [format!("{p}-deployment-x"), format!("{p}-allowed-x")];
-    let _guard = run_containers(
+    let _guard = Cleanup::run(
         &[deployment.clone(), allowed.clone()],
         &["sh", "-c", "while true; do echo tick; sleep 0.2; done"],
     );
@@ -445,7 +467,7 @@ rules:
 
     // The CLI shows only the status for a refused upgrade, so the rule is checked in the audit log.
     let out = proxy.docker(&["attach", "--no-stdin", &deployment]);
-    assert!(stderr(&out).contains("received 403"), "{}", stderr(&out));
+    assert_stderr(&out, "received 403");
     let denied = std::iter::from_fn(|| Some(proxy.next_log()))
         .find(|l| l["action"] == "attach")
         .unwrap();
@@ -470,7 +492,7 @@ rules:
 fn logs_follow_streams_until_interrupted() {
     let p = prefix();
     let name = format!("{p}-logs-x");
-    let _guard = run_containers(
+    let _guard = Cleanup::run(
         std::slice::from_ref(&name),
         &["sh", "-c", "while true; do echo tick; sleep 0.2; done"],
     );
@@ -495,7 +517,10 @@ fn cp_follows_archive_read_and_write_rules() {
         format!("{p}-readonly-x"),
         format!("{p}-allowed-x"),
     ];
-    let _guard = Containers::create(&[deployment.clone(), readonly.clone(), allowed.clone()]);
+    let _guard = Cleanup::create(
+        "container",
+        &[deployment.clone(), readonly.clone(), allowed.clone()],
+    );
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -506,6 +531,7 @@ rules:
     ));
     let dir = std::env::temp_dir().join(&p);
     std::fs::create_dir(&dir).unwrap();
+    let _dir = Temp(dir.clone());
     let file = dir.join("in.txt");
     std::fs::write(&file, "hello").unwrap();
     let file = file.to_str().unwrap();
@@ -526,7 +552,6 @@ rules:
     let into = proxy.docker(&["cp", file, &format!("{allowed}:/tmp/in.txt")]);
     let outof = proxy.docker(&["cp", &format!("{allowed}:/tmp/in.txt"), back]);
     let copied = std::fs::read_to_string(back).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(denied_out.contains("denied by rule 2"), "{denied_out}");
     assert!(
@@ -545,17 +570,13 @@ fn privileged_exec_is_always_rejected() {
     use std::io::{Read, Write};
     let p = prefix();
     let allowed = format!("{p}-allowed-x");
-    let _guard = run_containers(std::slice::from_ref(&allowed), &["sleep", "600"]);
+    let _guard = Cleanup::run(std::slice::from_ref(&allowed), &["sleep", "600"]);
     let proxy =
         Proxy::start("rules: [{resource: container, actions: [inspect, exec], effect: allow}]");
 
     let out = proxy.docker(&["exec", "--privileged", &allowed, "true"]);
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("privileged exec is never allowed"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "privileged exec is never allowed");
 
     // The daemon matches JSON keys case-insensitively, and the last duplicate wins.
     for body in [
@@ -580,19 +601,11 @@ fn privileged_exec_is_always_rejected() {
     }
 }
 
-fn container_id(name: &str) -> String {
-    let out = Command::new("docker")
-        .args(["inspect", "--format", "{{.Id}}", name])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 #[test]
 fn rm_by_full_id_or_id_prefix_is_denied_by_name_rule() {
     let p = prefix();
     let deployment = format!("{p}-deployment-x");
-    let _guard = Containers::create(std::slice::from_ref(&deployment));
+    let _guard = Cleanup::create("container", std::slice::from_ref(&deployment));
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -600,15 +613,11 @@ rules:
   - {{resource: container, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
 "#
     ));
-    let id = container_id(&deployment);
+    let id = inspect_id("container", &deployment);
     for target in [&id[..], &id[..12]] {
         let out = proxy.docker(&["rm", target]);
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{target}: {}",
-            stderr(&out)
-        );
-        assert!(Containers::exists(&deployment));
+        assert_stderr(&out, "denied by rule 2");
+        assert!(Cleanup::exists("container", &deployment));
     }
 }
 
@@ -620,11 +629,7 @@ fn rm_of_a_missing_container_gets_dockers_404() {
     ));
     let out = proxy.docker(&["rm", &format!("{p}-missing")]);
     assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("No such container"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "No such container");
 }
 
 #[test]
@@ -636,7 +641,7 @@ fn rmi_of_a_missing_image_gets_dockers_404() {
     // checked as `{p}-app:latest`, the way the daemon reads it
     let out = proxy.docker(&["rmi", &format!("{p}-app")]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("No such image"), "{}", stderr(&out));
+    assert_stderr(&out, "No such image");
 }
 
 #[test]
@@ -645,6 +650,7 @@ fn a_failed_lookup_other_than_404_is_denied() {
     use std::os::unix::net::UnixListener;
     let dir = std::env::temp_dir().join(prefix());
     std::fs::create_dir(&dir).unwrap();
+    let _dir = Temp(dir.clone());
     let socket = dir.join("docker.sock");
     // A daemon that fails every request with a 500.
     let listener = UnixListener::bind(&socket).unwrap();
@@ -668,7 +674,6 @@ fn a_failed_lookup_other_than_404_is_denied() {
     .unwrap();
     let mut resp = String::new();
     conn.read_to_string(&mut resp).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     assert!(resp.contains("cannot look up container"), "{resp}");
 }
@@ -677,7 +682,7 @@ fn a_failed_lookup_other_than_404_is_denied() {
 fn rm_is_denied_by_label_rule_whatever_the_name() {
     let p = prefix();
     let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
-    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    let _guard = Cleanup("container", vec![prod.clone(), preprod.clone()]);
     for (name, env) in [(&prod, "prod"), (&preprod, "preprod")] {
         let out = Command::new("docker")
             .args(["create", "--name", name, "--label"])
@@ -695,53 +700,18 @@ rules:
 "#,
     );
 
-    for target in [prod.clone(), container_id(&prod)[..12].to_string()] {
+    for target in [
+        prod.clone(),
+        inspect_id("container", &prod)[..12].to_string(),
+    ] {
         let out = proxy.docker(&["rm", &target]);
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{target}: {}",
-            stderr(&out)
-        );
-        assert!(Containers::exists(&prod));
+        assert_stderr(&out, "denied by rule 2");
+        assert!(Cleanup::exists("container", &prod));
     }
 
     // `prod` must match the whole value, so `preprod` is not caught
     let out = proxy.docker(&["rm", &preprod]);
     assert!(out.status.success(), "{}", stderr(&out));
-}
-
-/// Volumes or networks created straight on the daemon, removed on drop.
-/// Also takes names the proxy should create, so they go away if the test fails.
-struct Removed(&'static str, Vec<String>);
-
-impl Removed {
-    fn create(kind: &'static str, names: &[String]) -> Removed {
-        for name in names {
-            let out = Command::new("docker")
-                .args([kind, "create", name])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "create {name}: {}", stderr(&out));
-        }
-        Removed(kind, names.to_vec())
-    }
-
-    fn exists(kind: &str, name: &str) -> bool {
-        Command::new("docker")
-            .args([kind, "inspect", name])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    }
-}
-
-impl Drop for Removed {
-    fn drop(&mut self) {
-        for name in &self.1 {
-            let _ = Command::new("docker").args([self.0, "rm", name]).output();
-        }
-    }
 }
 
 #[test]
@@ -752,8 +722,8 @@ fn volume_rm_and_create_follow_name_and_label_rules() {
         format!("{p}-scratch"),
         format!("{p}-prod"),
     ];
-    let _guard = Removed::create("volume", std::slice::from_ref(&deployment));
-    let _made = Removed("volume", vec![scratch.clone(), prod.clone()]);
+    let _guard = Cleanup::create("volume", std::slice::from_ref(&deployment));
+    let _made = Cleanup("volume", vec![scratch.clone(), prod.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -764,36 +734,24 @@ rules:
     ));
 
     let out = proxy.docker(&["volume", "rm", &deployment]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(Removed::exists("volume", &deployment));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(Cleanup::exists("volume", &deployment));
 
     let out = proxy.docker(&["volume", "create", &scratch]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Removed::exists("volume", &scratch));
+    assert!(Cleanup::exists("volume", &scratch));
     let out = proxy.docker(&["volume", "rm", &scratch]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!Removed::exists("volume", &scratch));
+    assert!(!Cleanup::exists("volume", &scratch));
 
     // labels come from the create body
     let out = proxy.docker(&["volume", "create", "--label", "env=prod", &prod]);
-    assert!(
-        stderr(&out).contains("denied by rule 3"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!Removed::exists("volume", &prod));
+    assert_stderr(&out, "denied by rule 3");
+    assert!(!Cleanup::exists("volume", &prod));
 
     // the name comes from the create body too
     let out = proxy.docker(&["volume", "create", &format!("other-{p}")]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows volume create"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows volume create");
 }
 
 /// Sends one raw HTTP request to the proxy and returns the whole response.
@@ -815,7 +773,7 @@ fn raw_request(addr: &str, method: &str, path: &str, body: &str) -> String {
 fn create_body_keys_in_another_case_are_denied() {
     let p = prefix();
     let [ok, deployment] = [format!("{p}-ok"), format!("{p}-deployment-x")];
-    let _made = Removed("volume", vec![ok.clone(), deployment.clone()]);
+    let _made = Cleanup("volume", vec![ok.clone(), deployment.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -835,8 +793,8 @@ rules:
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
         assert!(resp.contains(reason), "{resp}");
     }
-    assert!(!Removed::exists("volume", &deployment));
-    assert!(!Removed::exists("volume", &ok));
+    assert!(!Cleanup::exists("volume", &deployment));
+    assert!(!Cleanup::exists("volume", &ok));
 }
 
 #[test]
@@ -849,9 +807,9 @@ fn network_create_rm_connect_and_disconnect_follow_rules() {
         format!("{p}-deployment-app"),
     ];
     // declared first so it drops last, after the containers are gone
-    let _nets = Removed::create("network", std::slice::from_ref(&protected_net));
-    let _made = Removed("network", vec![net.clone()]);
-    let _containers = Containers::create(&[app.clone(), protected_app.clone()]);
+    let _nets = Cleanup::create("network", std::slice::from_ref(&protected_net));
+    let _made = Cleanup("network", vec![net.clone()]);
+    let _containers = Cleanup::create("container", &[app.clone(), protected_app.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -864,7 +822,7 @@ rules:
     let denied = |args: &[&str], rule: &str| {
         let out = proxy.docker(args);
         assert!(!out.status.success(), "{args:?} was allowed");
-        assert!(stderr(&out).contains(rule), "{args:?}: {}", stderr(&out));
+        assert_stderr(&out, rule);
     };
     let allowed = |args: &[&str]| {
         let out = proxy.docker(args);
@@ -899,10 +857,10 @@ rules:
         "denied by rule 2",
     );
     denied(&["network", "rm", &protected_net], "denied by rule 2");
-    assert!(Removed::exists("network", &protected_net));
+    assert!(Cleanup::exists("network", &protected_net));
 
     allowed(&["network", "rm", &net]);
-    assert!(!Removed::exists("network", &net));
+    assert!(!Cleanup::exists("network", &net));
 }
 
 #[test]
@@ -934,11 +892,7 @@ fn info_events_and_df_follow_system_rules() {
         (&["events", "--until", "0s"], "events"),
     ] {
         let out = proxy.docker(args);
-        assert!(
-            stderr(&out).contains(&format!("denied: no rule allows system {action}")),
-            "{args:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, &format!("denied: no rule allows system {action}"));
     }
     let out = proxy.docker(&["system", "df"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -947,11 +901,7 @@ fn info_events_and_df_follow_system_rules() {
     let out = proxy.docker(&["info", "--format", "{{.ID}}"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let out = proxy.docker(&["system", "df"]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows system df"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows system df");
 
     // `docker events` keeps the stream open and prints events as they happen.
     let name = format!("{}-events", prefix());
@@ -974,7 +924,7 @@ fn info_events_and_df_follow_system_rules() {
             let _ = tx.send(line);
         }
     });
-    let _guard = Containers::create(std::slice::from_ref(&name));
+    let _guard = Cleanup::create("container", std::slice::from_ref(&name));
     let line = lines.recv_timeout(Duration::from_secs(10));
     let still_running = events.try_wait().unwrap().is_none();
     let _ = events.kill();
@@ -990,13 +940,14 @@ fn proxy_without_daemon(policy: &str) -> Proxy {
     Proxy::start_with(policy, &[("DOCKER_SOCKET", socket.as_os_str())])
 }
 
-const ALL_ACTIONS: &str = "[list, inspect, create, start, stop, restart, kill, pause, unpause, delete, rename, update, exec, attach, logs, stats, top, archive-read, archive-write, pull, push, tag, build, prune, connect, disconnect, info, events, df]";
-
 #[test]
 fn swarm_services_plugins_and_secrets_are_always_denied() {
     let policy: String = ["container", "image", "volume", "network", "system"]
         .iter()
-        .map(|r| format!("  - {{resource: {r}, actions: {ALL_ACTIONS}, effect: allow}}\n"))
+        .map(|r| {
+            let all = config::ACTIONS.join(", ");
+            format!("  - {{resource: {r}, actions: [{all}], effect: allow}}\n")
+        })
         .collect();
     let proxy = proxy_without_daemon(&format!("rules:\n{policy}"));
     for args in [
@@ -1007,11 +958,7 @@ fn swarm_services_plugins_and_secrets_are_always_denied() {
     ] {
         let out = proxy.docker(args);
         assert!(!out.status.success(), "{args:?} was allowed");
-        assert!(
-            stderr(&out).contains("are always denied"),
-            "{args:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, "are always denied");
     }
     for (method, path) in [
         ("GET", "/v1.45/nodes"),
@@ -1035,11 +982,7 @@ fn prune_is_its_own_action() {
         (&["network", "prune", "-f"], "network prune"),
     ] {
         let out = proxy.docker(args);
-        assert!(
-            stderr(&out).contains(&format!("denied: no rule allows {what}")),
-            "{args:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, &format!("denied: no rule allows {what}"));
     }
     let proxy = proxy_without_daemon(
         r#"
@@ -1059,7 +1002,7 @@ rules:
 fn create_bodies_with_repeated_keys_are_denied() {
     let p = prefix();
     let name = format!("{p}-x");
-    let _made = Removed("volume", vec![name.clone()]);
+    let _made = Cleanup("volume", vec![name.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1072,14 +1015,14 @@ rules:
     let resp = raw_request(&proxy.addr, "POST", "/volumes/create", &body);
     assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     assert!(resp.contains("duplicate key"), "{resp}");
-    assert!(!Removed::exists("volume", &name));
+    assert!(!Cleanup::exists("volume", &name));
 }
 
 #[test]
 fn volume_create_with_driver_opts_is_denied() {
     let p = prefix();
     let name = format!("{p}-hostroot");
-    let _made = Removed("volume", vec![name.clone()]);
+    let _made = Cleanup("volume", vec![name.clone()]);
     let proxy = Proxy::start("rules: [{resource: volume, actions: [create], effect: allow}]");
     // A local volume with these options is a bind mount of the host root.
     let out = proxy.docker(&[
@@ -1093,12 +1036,8 @@ fn volume_create_with_driver_opts_is_denied() {
         "device=/",
         &name,
     ]);
-    assert!(
-        stderr(&out).contains("DriverOpts are always denied"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!Removed::exists("volume", &name));
+    assert_stderr(&out, "DriverOpts are always denied");
+    assert!(!Cleanup::exists("volume", &name));
 }
 
 #[test]
@@ -1123,7 +1062,7 @@ fn unclean_paths_are_denied() {
 fn lifecycle_verbs_follow_their_rules() {
     let p = prefix();
     let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
-    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    let _guard = Cleanup("container", vec![deployment.clone(), scratch.clone()]);
     for name in [&deployment, &scratch] {
         let out = Command::new("docker")
             .args(["run", "-d", "--name", name, "busybox", "sleep", "300"])
@@ -1155,11 +1094,7 @@ rules:
     for cmd in commands {
         let run = |name: &str| proxy.docker(&[*cmd, &[name][..]].concat());
         let out = run(&deployment);
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{cmd:?} {deployment}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, "denied by rule 2");
         let out = run(&scratch);
         assert!(out.status.success(), "{cmd:?} {scratch}: {}", stderr(&out));
     }
@@ -1167,18 +1102,14 @@ rules:
     // a verb no rule names stays denied
     let proxy = Proxy::start("rules: [{resource: container, actions: [start], effect: allow}]");
     let out = proxy.docker(&["stop", &scratch]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows container stop"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows container stop");
 }
 
 #[test]
 fn create_and_run_are_denied_for_a_protected_name() {
     let p = prefix();
     let [deployment, scratch] = [format!("{p}-deployment-x"), format!("{p}-scratch-x")];
-    let _guard = Containers(vec![deployment.clone(), scratch.clone()]);
+    let _guard = Cleanup("container", vec![deployment.clone(), scratch.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1188,23 +1119,19 @@ rules:
     ));
     for cmd in [&["create"][..], &["run", "-d"]] {
         let out = proxy.docker(&[cmd, &["--name", &deployment, "busybox", "true"]].concat());
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{cmd:?}: {}",
-            stderr(&out)
-        );
-        assert!(!Containers::exists(&deployment));
+        assert_stderr(&out, "denied by rule 2");
+        assert!(!Cleanup::exists("container", &deployment));
     }
     let out = proxy.docker(&["create", "--name", &scratch, "busybox", "true"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Containers::exists(&scratch));
+    assert!(Cleanup::exists("container", &scratch));
 }
 
 #[test]
 fn create_with_a_protected_label_is_denied() {
     let p = prefix();
     let [prod, preprod] = [format!("{p}-prod"), format!("{p}-preprod")];
-    let _guard = Containers(vec![prod.clone(), preprod.clone()]);
+    let _guard = Cleanup("container", vec![prod.clone(), preprod.clone()]);
     let proxy = Proxy::start(
         r#"
 rules:
@@ -1229,13 +1156,9 @@ rules:
     // with or without a name
     for name in [Some(&prod[..]), None] {
         let out = create(name, "prod");
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{name:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, "denied by rule 2");
     }
-    assert!(!Containers::exists(&prod));
+    assert!(!Cleanup::exists("container", &prod));
 
     let out = create(Some(&preprod), "preprod");
     assert!(out.status.success(), "{}", stderr(&out));
@@ -1251,8 +1174,11 @@ fn rename_needs_rename_on_the_old_name_and_create_on_the_new_one() {
         format!("{p}-deployment-y"),
         format!("{p}-renamed"),
     ];
-    let _guard = Containers::create(&[deployment.clone(), scratch.clone()]);
-    let _renamed = Containers(vec![tmp.clone(), protected.clone(), renamed.clone()]);
+    let _guard = Cleanup::create("container", &[deployment.clone(), scratch.clone()]);
+    let _renamed = Cleanup(
+        "container",
+        vec![tmp.clone(), protected.clone(), renamed.clone()],
+    );
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1264,26 +1190,18 @@ rules:
 
     // rename-then-delete fails at the rename
     let out = proxy.docker(&["rename", &deployment, &tmp]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
     assert!(!proxy.docker(&["rm", &tmp]).status.success());
-    assert!(Containers::exists(&deployment));
+    assert!(Cleanup::exists("container", &deployment));
 
     // renaming to a protected name is denied too
     let out = proxy.docker(&["rename", &scratch, &protected]);
-    assert!(
-        stderr(&out).contains("denied by rule 3"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(Containers::exists(&scratch));
+    assert_stderr(&out, "denied by rule 3");
+    assert!(Cleanup::exists("container", &scratch));
 
     let out = proxy.docker(&["rename", &scratch, &renamed]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Containers::exists(&renamed));
+    assert!(Cleanup::exists("container", &renamed));
 }
 
 #[test]
@@ -1295,8 +1213,8 @@ fn form_bodies_are_rejected() {
         format!("{p}-ok"),
         format!("{p}-sneaky"),
     ];
-    let _guard = Containers::create(std::slice::from_ref(&scratch));
-    let _renamed = Containers(vec![ok.clone(), sneaky.clone()]);
+    let _guard = Cleanup::create("container", std::slice::from_ref(&scratch));
+    let _renamed = Cleanup("container", vec![ok.clone(), sneaky.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1321,7 +1239,7 @@ rules:
         conn.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 403"), "{content_type}: {resp}");
         assert!(resp.contains("form"), "{resp}");
-        assert!(Containers::exists(&scratch));
+        assert!(Cleanup::exists("container", &scratch));
     }
 }
 
@@ -1329,7 +1247,7 @@ rules:
 fn create_body_is_read_the_way_the_daemon_reads_it() {
     let p = prefix();
     let name = format!("{p}-x");
-    let _guard = Containers(vec![name.clone()]);
+    let _guard = Cleanup("container", vec![name.clone()]);
     let proxy = Proxy::start(
         r#"
 rules:
@@ -1368,7 +1286,7 @@ rules:
         let resp = raw_request(&proxy.addr, "POST", &path, body);
         assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
         assert!(resp.contains(reason), "{body}: {resp}");
-        assert!(!Containers::exists(&name), "{body}");
+        assert!(!Cleanup::exists("container", &name), "{body}");
     }
     let resp = raw_request(
         &proxy.addr,
@@ -1379,58 +1297,11 @@ rules:
     assert!(resp.starts_with("HTTP/1.1 201"), "{resp}");
 }
 
-/// Image tags created straight on the daemon, removed on drop. The image is committed from a
-/// busybox container, so its ID is never shared with an image the test didn't make.
-struct Images(Vec<String>);
-
-impl Images {
-    /// Makes one image and gives it every tag in `tags`.
-    fn build(tags: &[String]) -> Images {
-        let guard = Images(tags.to_vec());
-        let src = Containers::create(&[prefix()]);
-        let docker = |args: &[&str]| {
-            let out = Command::new("docker").args(args).output().unwrap();
-            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
-        };
-        docker(&["commit", &src.0[0], &tags[0]]);
-        for t in &tags[1..] {
-            docker(&["tag", &tags[0], t]);
-        }
-        guard
-    }
-
-    fn exists(name: &str) -> bool {
-        Command::new("docker")
-            .args(["image", "inspect", name])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    }
-
-    fn id(name: &str) -> String {
-        let out = Command::new("docker")
-            .args(["image", "inspect", "--format", "{{.Id}}", name])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-}
-
-impl Drop for Images {
-    fn drop(&mut self) {
-        // By tag only: the image goes away with its last tag.
-        for name in &self.0 {
-            let _ = Command::new("docker").args(["rmi", name]).output();
-        }
-    }
-}
-
 #[test]
 fn rmi_by_id_checks_every_tag_and_rmi_by_tag_only_that_tag() {
     let p = prefix();
     let [app, deployment] = [format!("{p}-app:latest"), format!("{p}-deployment-app:v2")];
-    let _guard = Images::build(&[app.clone(), deployment.clone()]);
+    let _guard = Cleanup::image(&[app.clone(), deployment.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1438,31 +1309,27 @@ rules:
   - {{resource: image, actions: [delete], name: "{p}-deployment-.*", effect: deny}}
 "#
     ));
-    let id = Images::id(&app);
+    let id = inspect_id("image", &app);
     for target in [&id[..], &id[7..19]] {
         let out = proxy.docker(&["rmi", "-f", target]);
-        assert!(
-            stderr(&out).contains("denied by rule 2"),
-            "{target}: {}",
-            stderr(&out)
-        );
-        assert!(Images::exists(&app) && Images::exists(&deployment));
+        assert_stderr(&out, "denied by rule 2");
+        assert!(Cleanup::exists("image", &app) && Cleanup::exists("image", &deployment));
     }
 
     let out = proxy.docker(&["rmi", &app]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!Images::exists(&app));
-    assert!(Images::exists(&deployment));
+    assert!(!Cleanup::exists("image", &app));
+    assert!(Cleanup::exists("image", &deployment));
 }
 
 #[test]
 fn rmi_by_a_tag_that_is_an_id_prefix_checks_every_tag() {
     let p = prefix();
     let deployment = format!("{p}-deployment-app:v2");
-    let mut guard = Images::build(std::slice::from_ref(&deployment));
+    let mut guard = Cleanup::image(std::slice::from_ref(&deployment));
     // The daemon deletes by ID when the reference is a prefix of the image ID, whatever tag it names.
-    let hex = Images::id(&deployment)[7..19].to_string();
-    guard.0.push(format!("{hex}:latest"));
+    let hex = inspect_id("image", &deployment)[7..19].to_string();
+    guard.1.push(format!("{hex}:latest"));
     let out = Command::new("docker")
         .args(["tag", &deployment, &hex])
         .output()
@@ -1476,12 +1343,8 @@ rules:
 "#
     ));
     let out = proxy.docker(&["rmi", "-f", &hex]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(Images::exists(&deployment));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(Cleanup::exists("image", &deployment));
 }
 
 #[test]
@@ -1510,17 +1373,9 @@ rules:
     assert!(out.status.success(), "{digest}: {}", stderr(&out));
 
     let out = proxy.docker(&["pull", &format!("{p}-deployment-x:1")]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
     let out = proxy.docker(&["pull", "busybox:latest"]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows image pull on busybox:latest"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows image pull on busybox:latest");
 }
 
 #[test]
@@ -1528,7 +1383,7 @@ fn build_is_checked_against_its_tags_and_never_uses_the_host_network() {
     use std::io::Write;
     let p = prefix();
     let [app, deployment] = [format!("{p}-app:1"), format!("{p}-deployment-app:1")];
-    let _guard = Images(vec![app.clone(), deployment.clone()]);
+    let _guard = Cleanup("image", vec![app.clone(), deployment.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1561,23 +1416,15 @@ rules:
 
     let out = build(&["-t", &app]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Images::exists(&app));
+    assert!(Cleanup::exists("image", &app));
 
     // every tag is checked
     let out = build(&["-t", &app, "-t", &deployment]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!Images::exists(&deployment));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(!Cleanup::exists("image", &deployment));
 
     let out = build(&["-t", &app, "--network", "host"]);
-    assert!(
-        stderr(&out).contains("denied: build with networkmode=host"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: build with networkmode=host");
 }
 
 #[test]
@@ -1614,9 +1461,9 @@ fn tag_and_push_follow_name_rules() {
         format!("{p}-deployment-app:v2"),
     ];
     let [other, new_deployment] = [format!("{p}-other:1"), format!("{p}-deployment-app:v3")];
-    let _app = Images::build(&[app.clone(), local.clone()]);
-    let _deployment = Images::build(std::slice::from_ref(&deployment));
-    let _new = Images(vec![other.clone(), new_deployment.clone()]);
+    let _app = Cleanup::image(&[app.clone(), local.clone()]);
+    let _deployment = Cleanup::image(std::slice::from_ref(&deployment));
+    let _new = Cleanup("image", vec![other.clone(), new_deployment.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1627,50 +1474,34 @@ rules:
 
     let out = proxy.docker(&["tag", &app, &other]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Images::exists(&other));
+    assert!(Cleanup::exists("image", &other));
 
     // the new name is checked
     let out = proxy.docker(&["tag", &app, &new_deployment]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!Images::exists(&new_deployment));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(!Cleanup::exists("image", &new_deployment));
 
     // and so is every tag of the source
     let out = proxy.docker(&["tag", &deployment, &format!("{p}-copy:1")]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
 
     let out = proxy.docker(&["push", &deployment]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
 
     let out = proxy.docker(&["push", &local]);
-    assert!(
-        stderr(&out).contains("connection refused"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "connection refused");
 }
 
 #[test]
 fn commit_needs_the_source_container_and_the_new_image_name() {
     let p = prefix();
     let [deployment, allowed] = [format!("{p}-deployment-x"), format!("{p}-allowed-x")];
-    let _containers = Containers::create(&[deployment.clone(), allowed.clone()]);
+    let _containers = Cleanup::create("container", &[deployment.clone(), allowed.clone()]);
     let [img, protected] = [
         format!("{p}-img:latest"),
         format!("{p}-deployment-img:latest"),
     ];
-    let _images = Images(vec![img.clone(), protected.clone()]);
+    let _images = Cleanup("image", vec![img.clone(), protected.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1682,31 +1513,23 @@ rules:
     ));
 
     let out = proxy.docker(&["commit", &deployment, &img]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(!Images::exists(&img));
+    assert_stderr(&out, "denied by rule 2");
+    assert!(!Cleanup::exists("image", &img));
 
     let out = proxy.docker(&["commit", &allowed, &protected]);
-    assert!(
-        stderr(&out).contains("denied by rule 4"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 4");
 
     let out = proxy.docker(&["commit", &allowed, &img]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(Images::exists(&img));
+    assert!(Cleanup::exists("image", &img));
 }
 
 #[test]
 fn image_list_inspect_and_prune_follow_rules() {
     let p = prefix();
     let [app, deployment] = [format!("{p}-app:latest"), format!("{p}-deployment-app:v2")];
-    let _app = Images::build(std::slice::from_ref(&app));
-    let _deployment = Images::build(std::slice::from_ref(&deployment));
+    let _app = Cleanup::image(std::slice::from_ref(&app));
+    let _deployment = Cleanup::image(std::slice::from_ref(&deployment));
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1732,19 +1555,11 @@ rules:
     assert!(out.status.success(), "{}", stderr(&out));
 
     let out = proxy.docker(&["image", "inspect", &deployment]);
-    assert!(
-        stderr(&out).contains("denied by rule 2"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied by rule 2");
 
     // Only the denied case: an allowed prune would remove other users' dangling images.
     let out = proxy.docker(&["image", "prune", "-f"]);
-    assert!(
-        stderr(&out).contains("denied: no rule allows image prune"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "denied: no rule allows image prune");
 }
 
 #[test]
@@ -1807,10 +1622,12 @@ fn create_proxy_with_fake_daemon(extra: &str) -> Proxy {
             let _ = conn.write_all(resp.as_bytes());
         }
     });
-    Proxy::start_with(
+    let mut proxy = Proxy::start_with(
         &format!("rules: [{{resource: container, actions: [create], effect: allow}}]\n{extra}"),
         &[("DOCKER_SOCKET", socket.as_os_str())],
-    )
+    );
+    proxy.temp.push(Temp(socket));
+    proxy
 }
 
 #[test]
@@ -1833,19 +1650,11 @@ fn create_escape_hatches_are_always_rejected() {
     ] {
         let out = proxy.docker(&[&["run", "--rm"], flags, &["busybox", "true"]].concat());
         assert!(!out.status.success(), "{flags:?} was allowed");
-        assert!(
-            stderr(&out).contains(&format!("HostConfig.{field}")),
-            "{flags:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, &format!("HostConfig.{field}"));
     }
     // the rules allow it, so a plain create gets through
     let out = proxy.docker(&["create", "busybox"]);
-    assert!(
-        stderr(&out).contains("fake daemon got POST"),
-        "{}",
-        stderr(&out)
-    );
+    assert_stderr(&out, "fake daemon got POST");
 }
 
 #[test]
@@ -1853,6 +1662,7 @@ fn binds_need_the_bind_path_allowlist() {
     let p = prefix();
     let dir = std::env::temp_dir().join(&p);
     std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let _dir = Temp(dir.clone());
     let dir = dir.to_str().unwrap().to_string();
     let allow = format!("bind_paths: [\"{dir}(/.*)?\", {{path: \"{dir}/rw\", rw: true}}]");
 
@@ -1882,7 +1692,7 @@ fn binds_need_the_bind_path_allowlist() {
         ),
     ] {
         let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
-        assert!(stderr(&out).contains(reason), "{flags:?}: {}", stderr(&out));
+        assert_stderr(&out, reason);
     }
     // a path with `rw: true` may be bound read-write
     for flags in [
@@ -1890,17 +1700,13 @@ fn binds_need_the_bind_path_allowlist() {
         ["--mount", &format!("type=bind,src={dir}/rw,dst=/h")],
     ] {
         let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
-        assert!(
-            stderr(&out).contains("fake daemon got POST"),
-            "{flags:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, "fake daemon got POST");
     }
 
     // under the allowlist, and named volumes and tmpfs, on the real daemon
     let [name, vol, vol2] = [format!("{p}-x"), format!("{p}-vol"), format!("{p}-vol2")];
-    let _vols = Removed("volume", vec![vol.clone(), vol2.clone()]);
-    let _made = Containers(vec![name.clone()]);
+    let _vols = Cleanup("volume", vec![vol.clone(), vol2.clone()]);
+    let _made = Cleanup("container", vec![name.clone()]);
     let proxy = Proxy::start(&format!(
         "rules: [{{resource: container, actions: [create], effect: allow}}, {{resource: volume, actions: [create], name: '{p}-.*', effect: allow}}]\n{allow}"
     ));
@@ -1923,8 +1729,6 @@ fn binds_need_the_bind_path_allowlist() {
         "busybox",
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
-    drop(_made);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1936,10 +1740,10 @@ fn mounting_a_named_volume_needs_volume_create() {
         format!("{p}-vol"),
     ];
     // declared first so they drop last, after the container is gone
-    let _protected = Removed::create("volume", std::slice::from_ref(&protected));
+    let _protected = Cleanup::create("volume", std::slice::from_ref(&protected));
     let other = format!("other-{p}");
-    let _vol = Removed("volume", vec![vol.clone(), other.clone()]);
-    let _made = Containers(vec![name.clone()]);
+    let _vol = Cleanup("volume", vec![vol.clone(), other.clone()]);
+    let _made = Cleanup("container", vec![name.clone()]);
     let proxy = Proxy::start(&format!(
         r#"
 rules:
@@ -1961,8 +1765,8 @@ rules:
         ),
     ] {
         let out = proxy.docker(&[&["create", "--name", &name], &flags[..], &["busybox"]].concat());
-        assert!(stderr(&out).contains(reason), "{flags:?}: {}", stderr(&out));
-        assert!(!Containers::exists(&name));
+        assert_stderr(&out, reason);
+        assert!(!Cleanup::exists("container", &name));
     }
     // allowed names and anonymous volumes get through
     let out = proxy.docker(&[
@@ -2007,11 +1811,7 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
         (&["--userns", "host"], "UsernsMode"),
     ] {
         let out = proxy.docker(&[&["create"], flags, &["busybox"]].concat());
-        assert!(
-            stderr(&out).contains(&format!("HostConfig.{field}")),
-            "{flags:?}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, &format!("HostConfig.{field}"));
     }
     let path = "/v1.45/containers/create";
     for (host_config, reason) in [
@@ -2062,10 +1862,6 @@ fn create_guard_covers_namespace_joins_and_other_escapes() {
         "no-new-privileges=true",
     ] {
         let out = proxy.docker(&["create", "--security-opt", opt, "busybox"]);
-        assert!(
-            stderr(&out).contains("fake daemon got POST"),
-            "{opt}: {}",
-            stderr(&out)
-        );
+        assert_stderr(&out, "fake daemon got POST");
     }
 }
