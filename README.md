@@ -45,6 +45,9 @@ rules:
 - A rule with `name` or `labels` never matches requests without a target, such as list.
 - `docker cp` out of a container and `docker export` need `archive-read`. `docker cp` into a container needs `archive-write` and also `archive-read`, because the CLI first checks the destination path.
 - `docker exec --privileged` is always denied. Exec start, resize and inspect by exec ID need no rule, because the exec was checked when it was created.
+- Prune has no target, so name and label rules don't protect anything from it: allowing container, image, volume or network prune removes every unused one, protected names included.
+- Network connect and disconnect are checked on the network and on the container, with the same action. Volume and network create are checked against the name and labels in the request body.
+- Swarm, services, nodes, tasks, plugins, secrets, configs, session and grpc are always denied, whatever the rules say. So are volume create with `DriverOpts` and paths with `//`, `/./` or `/../`.
 - `_ping` and `version` are always allowed. Endpoints the proxy doesn't map to an action yet are denied.
 
 ### Create guard
