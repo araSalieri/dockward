@@ -294,7 +294,9 @@ fn each_request_logs_one_json_line() {
         "rules: [{{resource: container, actions: [delete], name: '{p}-scratch-.*', effect: allow}}]"
     ));
 
-    proxy.docker(&["rm", &deployment]);
+    // by ID prefix, so the log shows both the identifier and the name it resolved to
+    let id = container_id(&deployment)[..12].to_string();
+    proxy.docker(&["rm", &id]);
     proxy.docker(&["rm", &scratch]);
 
     let mut lines = Vec::new();
@@ -308,17 +310,19 @@ fn each_request_logs_one_json_line() {
     assert_eq!(denied["result"], "deny");
     assert_eq!(denied["resource"], "container");
     assert_eq!(denied["action"], "delete");
-    assert_eq!(denied["target"], deployment.as_str());
+    assert_eq!(denied["target"], id.as_str());
+    assert_eq!(denied["names"], serde_json::json!([deployment]));
     assert_eq!(denied["rule"], serde_json::Value::Null);
     assert!(
         denied["path"]
             .as_str()
             .unwrap()
-            .ends_with(&format!("/containers/{deployment}"))
+            .ends_with(&format!("/containers/{id}"))
     );
     assert_eq!(allowed["level"], "info");
     assert_eq!(allowed["result"], "allow");
     assert_eq!(allowed["target"], scratch.as_str());
+    assert_eq!(allowed["names"], serde_json::json!([scratch]));
     assert_eq!(allowed["rule"], 1);
     // the CLI's _ping calls are logged too, one line each
     assert!(

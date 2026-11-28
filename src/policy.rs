@@ -34,6 +34,8 @@ pub struct Decision {
     /// 1-based index of the deciding rule, `None` for the default deny.
     pub rule: Option<usize>,
     pub reason: String,
+    /// The names the rules were checked against, as looked up on the daemon. Set by the proxy.
+    pub names: Vec<String>,
 }
 
 impl Decision {
@@ -43,6 +45,7 @@ impl Decision {
             allow: false,
             rule: None,
             reason: reason.into(),
+            names: Vec::new(),
         }
     }
 }
@@ -73,9 +76,8 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
     for &name in &names {
         if let Some((i, r)) = first(Effect::Deny, name) {
             return Decision {
-                allow: false,
                 rule: Some(i + 1),
-                reason: format!("denied by {}", r.text),
+                ..Decision::deny(format!("denied by {}", r.text))
             };
         }
     }
@@ -99,6 +101,7 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
         allow: true,
         rule: allowed_by,
         reason: "allowed".into(),
+        names: Vec::new(),
     }
 }
 

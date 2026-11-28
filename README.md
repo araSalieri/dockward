@@ -128,4 +128,4 @@ Image rules match tags as Docker shows them (`app:latest`, `ghcr.io/x/app:1`), w
 
 ## Logs
 
-One JSON line per request on stdout, with method, path, resource, action, target, matched rule and result. Denials are at `"level": "warn"`. Read them with `docker compose logs dockward`.
+One JSON line per request on stdout, with method, path, resource, action, target (as written), names (what the target resolved to), matched rule and result. Denials are at `"level": "warn"`. Read them with `docker compose logs dockward`.

@@ -11,6 +11,7 @@ pub fn log(method: &str, path: &str, req: Option<&Request>, d: &Decision) {
         "resource": req.map(|r| r.resource.as_str()),
         "action": req.map(|r| r.action),
         "target": req.and_then(|r| r.target.as_deref()),
+        "names": d.names,
         "rule": d.rule,
         "result": if d.allow { "allow" } else { "deny" },
         "reason": d.reason,

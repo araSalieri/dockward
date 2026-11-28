@@ -77,6 +77,7 @@ async fn handle(
                 allow: true,
                 rule: None,
                 reason: "always allowed".into(),
+                names: Vec::new(),
             },
         ),
         Classified::Unknown => (
@@ -153,7 +154,13 @@ async fn check(
         (None, Some(id)) => resolve(socket, r, id).await,
     };
     match targets {
-        Ok(t) => decide(r, &t, config),
+        Ok(t) => Decision {
+            names: t
+                .iter()
+                .map(|t| t.name.trim_start_matches('/').into())
+                .collect(),
+            ..decide(r, &t, config)
+        },
         Err(e) => Decision::deny(format!(
             "denied: cannot look up {}: {e}",
             r.resource.as_str()
