@@ -56,17 +56,19 @@ Container create (`docker create` and `docker run`) is rejected whatever the rul
 - `SecurityOpt` with `seccomp` or `apparmor` set to `unconfined`, in the `=` or the old `:` form
 - `MaskedPaths` or `ReadonlyPaths` set at all (`--security-opt systempaths=unconfined` sends them empty)
 - `Mounts` of a type other than `bind`, `volume` or `tmpfs`, and volume mounts with driver options (local options `type=none,o=bind,device=/` are a host bind)
-- host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`
+- host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`, or that are read-write on a path that is only allowed read-only
 
 Named volumes and tmpfs mounts are always allowed. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
 
 ```yaml
 bind_paths:                    # optional, empty by default: no host binds
-  - /srv/hermes(/.*)?          # regex, must match the whole source path
+  - /srv/hermes(/.*)?          # regex, must match the whole source path. Read-only binds only.
+  - path: /srv/scratch(/.*)?   # same, and read-write binds are allowed too
+    rw: true
 rules: [...]
 ```
 
-Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds an allowed path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. Any allowed path can be bound read-write, so treat it as access to the whole host unless containers can't write to it (for example, it sits on a read-only filesystem).
+A bind is read-only with `:ro` in `-v` or `readonly` in `--mount`. Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds a path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. So `rw: true` on a path is the same as access to the whole host, unless containers can't write to it in practice (for example, it sits on a read-only filesystem).
 
 ## Actions
 

@@ -126,8 +126,16 @@ pub struct Rule {
 #[derive(Debug)]
 pub struct Config {
     pub rules: Vec<Rule>,
-    /// Host paths container create may bind mount, full-match regexes. Empty by default.
-    pub bind_paths: Vec<Regex>,
+    /// Host paths container create may bind mount. Empty by default.
+    pub bind_paths: Vec<BindPath>,
+}
+
+#[derive(Debug)]
+pub struct BindPath {
+    /// Full-match regex on the cleaned source path.
+    pub path: Regex,
+    /// Whether the bind may be read-write. Read-only by default.
+    pub rw: bool,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +144,23 @@ struct RawConfig {
     #[serde(default)]
     rules: Vec<RawRule>,
     #[serde(default)]
-    bind_paths: Vec<String>,
+    bind_paths: Vec<RawBindPath>,
+}
+
+/// A regex, or `{path: <regex>, rw: true}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawBindPath {
+    Path(String),
+    Entry(BindEntry),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindEntry {
+    path: String,
+    #[serde(default)]
+    rw: bool,
 }
 
 #[derive(Deserialize)]
@@ -160,11 +184,17 @@ pub fn parse(yaml: &str) -> Result<Config, String> {
         .collect::<Result<_, _>>()?;
     let bind_paths = raw
         .bind_paths
-        .iter()
+        .into_iter()
         .map(|p| {
-            Regex::new(&format!("^(?:{p})$")).map_err(|e| format!("bad bind_paths regex: {e}"))
+            let (p, rw) = match p {
+                RawBindPath::Path(p) => (p, false),
+                RawBindPath::Entry(e) => (e.path, e.rw),
+            };
+            let path = Regex::new(&format!("^(?:{p})$"))
+                .map_err(|e| format!("bad bind_paths regex: {e}"))?;
+            Ok(BindPath { path, rw })
         })
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, String>>()?;
     Ok(Config { rules, bind_paths })
 }
 

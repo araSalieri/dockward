@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
 use hyper::Method;
-use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::config::{ACTIONS, Resource};
+use crate::config::{ACTIONS, BindPath, Resource};
 use crate::guard::{create, field, parse};
 use crate::policy::{Request, Target};
 
@@ -331,7 +330,7 @@ fn has_tag(r: &str) -> bool {
 pub fn body_checks(
     r: Request,
     body: &[u8],
-    bind_paths: &[Regex],
+    bind_paths: &[BindPath],
 ) -> Result<Vec<(Request, Option<Target>)>, String> {
     let v = parse(body)?;
     if r.resource == Resource::Container && r.action == "create" {

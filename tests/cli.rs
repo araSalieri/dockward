@@ -1762,21 +1762,42 @@ fn binds_need_the_bind_path_allowlist() {
     let dir = std::env::temp_dir().join(&p);
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let dir = dir.to_str().unwrap().to_string();
-    let allow = format!("bind_paths: [\"{dir}(/.*)?\"]");
+    let allow = format!("bind_paths: [\"{dir}(/.*)?\", {{path: \"{dir}/rw\", rw: true}}]");
 
-    // outside the allowlist, also after the daemon cleans the path
+    // outside the allowlist, also after the daemon cleans the path, or read-write on a read-only path
     let proxy = create_proxy_with_fake_daemon(&allow);
-    for (flags, field) in [
-        (["-v", &format!("{dir}/../:/h")], "Binds"),
-        (["-v", &format!("{dir}x:/h")], "Binds"),
+    for (flags, reason) in [
+        (["-v", &format!("{dir}/../:/h:ro")], "HostConfig.Binds"),
+        (["-v", &format!("{dir}x:/h:ro")], "HostConfig.Binds"),
         (
-            ["--mount", &format!("type=bind,src={dir}/sub/../..,dst=/h")],
-            "Mounts",
+            [
+                "--mount",
+                &format!("type=bind,src={dir}/sub/../..,dst=/h,readonly"),
+            ],
+            "HostConfig.Mounts",
+        ),
+        (["-v", &format!("{dir}/sub:/h")], "is only allowed read-only"),
+        (["-v", &format!("{dir}/sub:/h:rw")], "is only allowed read-only"),
+        (
+            ["--mount", &format!("type=bind,src={dir}/sub,dst=/h")],
+            "is only allowed read-only",
         ),
     ] {
         let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
         assert!(
-            stderr(&out).contains(&format!("HostConfig.{field}")),
+            stderr(&out).contains(reason),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+    // a path with `rw: true` may be bound read-write
+    for flags in [
+        ["-v", &format!("{dir}/rw:/h")],
+        ["--mount", &format!("type=bind,src={dir}/rw,dst=/h")],
+    ] {
+        let out = proxy.docker(&[&["create"], &flags[..], &["busybox"]].concat());
+        assert!(
+            stderr(&out).contains("fake daemon got POST"),
             "{flags:?}: {}",
             stderr(&out)
         );
@@ -1794,9 +1815,9 @@ fn binds_need_the_bind_path_allowlist() {
         "--name",
         &name,
         "-v",
-        &format!("{dir}/sub:/a"),
+        &format!("{dir}/sub:/a:ro"),
         "--mount",
-        &format!("type=bind,src={dir},dst=/b"),
+        &format!("type=bind,src={dir},dst=/b,readonly"),
         "-v",
         &format!("{vol}:/c"),
         "--mount",
