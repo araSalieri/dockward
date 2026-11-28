@@ -28,14 +28,23 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
         Value::Array(a) => !a.is_empty(),
         _ => true,
     };
-    for f in ["Privileged", "CapAdd", "Devices"] {
+    // VolumesFrom mounts everything another container has, which may be the docker socket
+    for f in ["Privileged", "CapAdd", "Devices", "VolumesFrom"] {
         if field(hc, f)?.is_some_and(set) {
             return never(f);
         }
     }
+    // `--security-opt systempaths=unconfined` sends them empty, which unmasks /proc and /sys
+    for f in ["MaskedPaths", "ReadonlyPaths"] {
+        if field(hc, f)?.is_some_and(|v| !v.is_null()) {
+            return never(f);
+        }
+    }
+    // `container:<x>` joins another container's namespaces, which gets around exec rules
     for f in ["PidMode", "IpcMode", "NetworkMode", "UTSMode"] {
         let mode = field(hc, f)?.and_then(Value::as_str).unwrap_or("");
-        if mode.eq_ignore_ascii_case("host") {
+        let m = mode.to_ascii_lowercase();
+        if m == "host" || m.starts_with("container:") {
             return never(&format!("{f} {mode}"));
         }
     }
@@ -73,7 +82,19 @@ pub fn create(v: &Value, bind_paths: &[Regex]) -> Result<(), String> {
         match field(m, "Type")?.and_then(Value::as_str).unwrap_or("") {
             "bind" => bind(source, "Mounts")?,
             "tmpfs" => {}
-            "volume" => {}
+            // local driver opts `type=none,o=bind,device=/` make a host bind
+            "volume" => {
+                let opts = match field(m, "VolumeOptions")? {
+                    Some(vo) if !vo.is_null() => match field(vo, "DriverConfig")? {
+                        Some(dc) if !dc.is_null() => field(dc, "Options")?,
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if opts.is_some_and(|o| !o.is_null() && o != &Value::Object(Map::new())) {
+                    return never("Mounts volume DriverConfig.Options");
+                }
+            }
             t => return never(&format!("Mounts type {t:?}")),
         }
     }

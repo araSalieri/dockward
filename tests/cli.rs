@@ -1478,3 +1478,57 @@ fn binds_need_the_bind_path_allowlist() {
     drop(_made);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn create_guard_covers_namespace_joins_and_other_escapes() {
+    let proxy = create_proxy_with_fake_daemon("");
+    for (flags, field) in [
+        (&["--pid", "container:x"][..], "PidMode"),
+        (&["--ipc", "container:x"], "IpcMode"),
+        (&["--network", "container:x"], "NetworkMode"),
+        (&["--volumes-from", "x"], "VolumesFrom"),
+        (
+            &[
+                "--mount",
+                "type=volume,src=v,dst=/v,volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/",
+            ],
+            "Mounts",
+        ),
+        (&["--security-opt", "systempaths=unconfined"], "MaskedPaths"),
+    ] {
+        let out = proxy.docker(&[&["create"], flags, &["busybox"]].concat());
+        assert!(
+            stderr(&out).contains(&format!("HostConfig.{field}")),
+            "{flags:?}: {}",
+            stderr(&out)
+        );
+    }
+    let path = "/v1.45/containers/create";
+    for (host_config, reason) in [
+        (r#"{"UTSMode":"container:x"}"#, "HostConfig.UTSMode"),
+        (r#"{"NetworkMode":"HOST"}"#, "HostConfig.NetworkMode"),
+        (
+            r#"{"SecurityOpt":["seccomp:unconfined"]}"#,
+            "HostConfig.SecurityOpt",
+        ),
+        (r#"{"ReadonlyPaths":[]}"#, "HostConfig.ReadonlyPaths"),
+        (r#"{"privileged":true}"#, "must be spelled"),
+    ] {
+        let body = format!(r#"{{"Image":"busybox","HostConfig":{host_config}}}"#);
+        let resp = raw_request(&proxy.addr, "POST", path, &body);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{body}: {resp}");
+        assert!(resp.contains(reason), "{body}: {resp}");
+    }
+    let body = r#"{"Image":"busybox","hostconfig":{"Privileged":true}}"#;
+    let resp = raw_request(&proxy.addr, "POST", path, body);
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    assert!(resp.contains("must be spelled"), "{resp}");
+    // what the CLI sends when none of these flags are used gets through
+    let resp = raw_request(
+        &proxy.addr,
+        "POST",
+        path,
+        r#"{"Image":"busybox","HostConfig":{"NetworkMode":"bridge","PidMode":"","VolumesFrom":null,"MaskedPaths":null,"Mounts":[{"Type":"volume","Source":"v","Target":"/v","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{}}}}]}}"#,
+    );
+    assert!(resp.contains("fake daemon got POST"), "{resp}");
+}
