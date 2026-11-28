@@ -47,6 +47,27 @@ rules:
 - `docker exec --privileged` is always denied. Exec start, resize and inspect by exec ID need no rule, because the exec was checked when it was created.
 - `_ping` and `version` are always allowed. Endpoints the proxy doesn't map to an action yet are denied.
 
+### Create guard
+
+Container create (`docker create` and `docker run`) is rejected whatever the rules say when it asks for a way out to the host. The 403 names the field. Rejected:
+
+- `Privileged`, `CapAdd`, `Devices` and `VolumesFrom`, when set
+- `PidMode`, `IpcMode`, `NetworkMode` and `UTSMode` set to `host` or `container:<x>`, in any case. Joining another container's namespaces gets around exec rules.
+- `SecurityOpt` with `seccomp` or `apparmor` set to `unconfined`, in the `=` or the old `:` form
+- `MaskedPaths` or `ReadonlyPaths` set at all (`--security-opt systempaths=unconfined` sends them empty)
+- `Mounts` of a type other than `bind`, `volume` or `tmpfs`, and volume mounts with driver options (local options `type=none,o=bind,device=/` are a host bind)
+- host bind mounts, from `-v` (`Binds`) or `--mount type=bind` (`Mounts`), whose source is not in `bind_paths`
+
+Named volumes and tmpfs mounts are always allowed. Body keys must use Docker's spelling (`HostConfig`, not `hostconfig`), and a body with a key repeated in another case is rejected, since the daemon reads keys case-insensitively.
+
+```yaml
+bind_paths:                    # optional, empty by default: no host binds
+  - /srv/hermes(/.*)?          # regex, must match the whole source path
+rules: [...]
+```
+
+Bind sources are cleaned (`..`, `.` and repeated `/`) before matching, like the daemon does. The proxy can't see the host filesystem, so it doesn't follow symlinks, but the daemon does. A container that binds an allowed path read-write can create a symlink in it to `/`, and a later bind of that symlink mounts the host root. Only allow paths no container can write to, or that nothing can bind read-write.
+
 ## Actions
 
 A rule's `actions` list takes verbs and aliases. A config with an unknown action fails to start.
