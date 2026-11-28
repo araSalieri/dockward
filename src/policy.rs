@@ -70,7 +70,8 @@ pub fn decide(req: &Request, targets: &[Target], config: &Config) -> Decision {
                         "denied: no rule allows {} {}{}",
                         req.resource.as_str(),
                         req.action,
-                        name.map(|t| format!(" on {}", t.name.trim_start_matches('/')))
+                        name.filter(|t| !t.name.is_empty())
+                            .map(|t| format!(" on {}", t.name.trim_start_matches('/')))
                             .unwrap_or_default()
                     ),
                 };
@@ -206,6 +207,114 @@ rules:
                 (allow, rule),
                 "{action} {target:?}: {}",
                 d.reason
+            );
+        }
+    }
+
+    #[test]
+    fn aliases_expand_to_fixed_verb_sets() {
+        let sets: &[(&str, &[&str])] = &[
+            (
+                "read",
+                &[
+                    "list",
+                    "inspect",
+                    "logs",
+                    "stats",
+                    "top",
+                    "archive-read",
+                    "info",
+                    "events",
+                    "df",
+                    "wait",
+                ],
+            ),
+            (
+                "write",
+                &[
+                    "create",
+                    "start",
+                    "stop",
+                    "restart",
+                    "kill",
+                    "pause",
+                    "unpause",
+                    "rename",
+                    "update",
+                    "archive-write",
+                    "commit",
+                    "pull",
+                    "push",
+                    "tag",
+                    "build",
+                    "connect",
+                    "disconnect",
+                ],
+            ),
+            ("delete", &["delete"]),
+        ];
+        for &(alias, verbs) in sets {
+            let policy =
+                format!("rules: [{{resource: container, actions: [{alias}], effect: allow}}]");
+            for &action in crate::config::ACTIONS.iter().chain(verbs) {
+                let d = check(&policy, action, Some("x"));
+                assert_eq!(
+                    d.allow,
+                    verbs.contains(&action),
+                    "{alias} {action}: {}",
+                    d.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn example_policy_allows_crud_except_on_deployment_containers() {
+        let config = parse(include_str!("../example/config.yaml")).unwrap();
+        let allowed = |resource, action, target: Option<&str>| {
+            let req = Request {
+                resource,
+                action,
+                target: target.map(String::from),
+            };
+            let targets: Vec<Target> = target
+                .into_iter()
+                .map(|n| Target {
+                    name: n.into(),
+                    labels: Default::default(),
+                })
+                .collect();
+            decide(&req, &targets, &config).allow
+        };
+        use Resource::*;
+        for (resource, action, target, want) in [
+            (Container, "list", None, true),
+            (Container, "create", Some("scratch"), true),
+            (Container, "delete", Some("scratch"), true),
+            (Container, "exec", Some("scratch"), true),
+            (Container, "inspect", Some("deployment-api"), true),
+            (Container, "logs", Some("deployment-api"), true),
+            (Container, "wait", Some("deployment-api"), true),
+            (Container, "delete", Some("deployment-api"), false),
+            (Container, "create", Some("deployment-api"), false),
+            (Container, "exec", Some("deployment-api"), false),
+            (Container, "stop", Some("deployment-api"), false),
+            (Container, "rename", Some("deployment-api"), false),
+            (Container, "archive-read", Some("deployment-api"), false),
+            // prune has no target, so it could remove stopped deployment containers
+            (Container, "prune", None, false),
+            (Image, "pull", Some("busybox"), true),
+            (Image, "delete", Some("busybox"), true),
+            (Volume, "create", Some("data"), true),
+            (Volume, "delete", Some("data"), true),
+            (Network, "create", Some("net"), true),
+            (Network, "connect", Some("net"), true),
+            (System, "info", None, true),
+        ] {
+            assert_eq!(
+                allowed(resource, action, target),
+                want,
+                "{resource:?} {action} {target:?}"
             );
         }
     }
