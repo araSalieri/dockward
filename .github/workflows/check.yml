@@ -1,0 +1,24 @@
+# Run formatting, lints and tests on every branch push and pull request.
+# The integration tests use the runner's Docker daemon.
+# publish.yml also calls this before building an image.
+name: check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/check.sh
