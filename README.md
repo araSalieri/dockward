@@ -33,12 +33,16 @@ rules:
   - resource: container        # container, image, volume, network or system
     actions: [delete, exec]    # one or more actions
     name: deployment-.*        # optional regex, must match the whole name
+    labels:                    # optional, every key must exist and its value match the regex
+      env: prod
     effect: deny               # allow or deny
 ```
 
 - A request that no rule allows is denied. A matching deny beats any allow.
 - `name` is matched against the whole name, so `deployment-.*` doesn't match `my-deployment-x`. The leading `/` Docker adds to container names is ignored. A rule without `name` matches any name.
-- A rule with `name` never matches requests without a target, such as list.
+- Label keys match exactly, values are whole-match regexes like `name`.
+- IDs and ID prefixes are looked up first, so rules see the real name and labels. A missing resource is checked against the identifier as written, so you get Docker's normal 404.
+- A rule with `name` or `labels` never matches requests without a target, such as list.
 - `_ping` and `version` are always allowed. Endpoints the proxy doesn't map to an action yet are denied.
 
 Actions: `list`, `inspect`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `delete`, `rename`, `update`, `exec`, `attach`, `logs`, `stats`, `top`, `archive-read`, `archive-write`, `commit`, `pull`, `push`, `tag`, `build`, `prune`, `connect`, `disconnect`, `info`, `events`, `df`.
