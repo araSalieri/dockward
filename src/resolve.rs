@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::Path;
 
 use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
-use hyper::{Request, StatusCode};
+use hyper::body::{Body, Bytes, Incoming};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::UnixStream;
@@ -83,14 +84,25 @@ fn deleted_tags(id: &str, image_id: &str, tags: Vec<String>) -> Vec<String> {
     }
 }
 
-async fn get(socket: &Path, path: &str) -> Result<(StatusCode, Bytes), Box<dyn std::error::Error>> {
-    let stream = UnixStream::connect(socket).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
+async fn get(socket: &Path, path: &str) -> Result<(StatusCode, Bytes), Box<dyn Error>> {
     let req = Request::get(path)
         .header("Host", "docker")
         .body(Empty::<Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
+    let resp = send(socket, req).await?;
     let status = resp.status();
     Ok((status, resp.into_body().collect().await?.to_bytes()))
+}
+
+/// Sends one request to the daemon on a new connection, which stays open for an upgrade
+/// (attach and exec hijack it).
+pub async fn send<B>(socket: &Path, req: Request<B>) -> Result<Response<Incoming>, Box<dyn Error>>
+where
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let stream = UnixStream::connect(socket).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(conn.with_upgrades());
+    Ok(sender.send_request(req).await?)
 }

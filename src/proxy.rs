@@ -10,13 +10,13 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::copy_bidirectional;
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
 
 use crate::audit;
 use crate::classify::{Classified, body_checks, classify};
 use crate::config::Config;
 use crate::policy::{Decision, Request as PolicyRequest, Target, decide};
-use crate::resolve::resolve;
+use crate::resolve::{resolve, send};
 
 type Body = Either<Incoming, Full<Bytes>>;
 
@@ -114,7 +114,7 @@ async fn handle(
         return Ok(message(StatusCode::FORBIDDEN, &decision.reason));
     }
     let client_upgrade = hyper::upgrade::on(&mut req);
-    Ok(match forward(req, &socket).await {
+    Ok(match send(&socket, req).await {
         Ok(mut resp) => {
             // attach and exec hijack the connection: once both sides switch, pipe raw bytes both ways
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -181,16 +181,6 @@ async fn check_each(
     }
     let (r, d) = denied.or(first).expect("at least one check");
     (Some(r), d)
-}
-
-async fn forward(
-    req: Request<Body>,
-    socket: &PathBuf,
-) -> Result<Response<Incoming>, Box<dyn std::error::Error>> {
-    let stream = UnixStream::connect(socket).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn.with_upgrades());
-    Ok(sender.send_request(req).await?)
 }
 
 fn message(status: StatusCode, msg: &str) -> Response<Body> {
