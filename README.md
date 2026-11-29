@@ -1,4 +1,8 @@
 # dockward
+> [!WARNING]
+> This repository is written by AI, except for this text :P. I created it so my Hermes Agent could run Docker containers.
+>
+> You can contribute to this repository or clone it. I don't mind :D
 
 A Docker socket proxy with rules. It looks like a Docker daemon on `:2375`, checks each request against your policy, and passes allowed requests to the real Docker socket. Denied requests get a 403 that the docker CLI prints, for example `denied: no rule allows container delete on deployment-api`.
 
